@@ -1,0 +1,83 @@
+<p align="center">
+  <img src="docs/icon.png" width="128" alt="Loft icon">
+</p>
+
+<h1 align="center">Loft</h1>
+
+<p align="center">
+  Screenshots and files to Cloudflare R2, straight from your menu bar.
+  <br><br>
+  <a href="https://github.com/dk-e/loft/releases/latest"><img src="https://img.shields.io/github/v/release/dk-e/loft" alt="Latest release"></a>
+  <a href="https://github.com/dk-e/loft/actions/workflows/ci.yml"><img src="https://github.com/dk-e/loft/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
+---
+
+- **Screenshots upload themselves.** Take one as usual. Loft uploads it and puts it on your clipboard.
+- **Drop anything.** Drag a file onto the menu bar icon to upload it.
+- **Your bucket, your domain.** Files go to your own R2 bucket and are served from your own URL. No middleman.
+- **Recent uploads, one click away.** Copy the link or the file, open it, or delete it from the bucket.
+
+## Install
+
+Download `Loft.zip` from the [latest release](https://github.com/dk-e/loft/releases/latest), unzip it and move `Loft.app` to Applications.
+
+Loft isn't notarized, so macOS will block the first launch. Clear the block with:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Loft.app
+```
+
+Requires macOS 14 or later.
+
+## Set up R2
+
+1. **Create a bucket.** Cloudflare dashboard → R2 → Create bucket.
+2. **Make it public.** Bucket → Settings → Public access. Connect a custom domain (e.g. `files.example.com`) or enable the `r2.dev` URL.
+3. **Create an API token.** R2 → Manage API tokens → Create API token, with **Object Read & Write** on that bucket. Copy the Access Key ID and Secret Access Key.
+4. **Note your Account ID**, shown on the R2 overview page.
+
+## Configure
+
+Click the Loft icon, then the gear:
+
+| Field | Value |
+| --- | --- |
+| Account ID | From step 4 |
+| Access key | Access Key ID |
+| Secret | Secret Access Key |
+| Bucket | Bucket name |
+| Public URL | Your custom domain or `r2.dev` URL |
+
+Allow folder access when macOS asks. Loft watches the folder macOS saves screenshots to; change it in Settings if you use another.
+
+**Copy link instead of file:** by default a new screenshot goes on the clipboard as an image. Turn this on to get its link instead.
+
+## Build from source
+
+Requires Swift 5.10+ (Xcode or `xcode-select --install`).
+
+```sh
+git clone https://github.com/dk-e/loft.git
+cd loft
+./build.sh
+```
+
+This builds `Loft.app`, installs it to `~/Applications` and launches it.
+
+## Releasing
+
+Push a version tag and CI builds a universal app and publishes the release:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+## Notes
+
+- Uploads get a random 8-character name, e.g. `files.example.com/aB3xK9mQ.png`.
+- Settings and history live in `~/Library/Application Support/Loft/`. The config file holds your secret key and is readable only by you.
+
+## License
+
+[MIT](LICENSE)
