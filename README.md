@@ -20,7 +20,7 @@
 
 ## Install
 
-Download `Loft.zip` from the [latest release](https://github.com/dk-e/loft/releases/latest), unzip it and move `Loft.app` to Applications.
+Download `Loft.dmg` from the [latest release](https://github.com/dk-e/loft/releases/latest), open it and drag Loft into Applications.
 
 Loft isn't notarized, so macOS will block the first launch. Clear the block with:
 
@@ -65,9 +65,11 @@ cd loft
 
 This builds `Loft.app`, installs it to `~/Applications` and launches it.
 
+To build the installer DMG: `pip install dmgbuild`, then `./build.sh --release && ./scripts/make-dmg.sh`.
+
 ## Releasing
 
-Push a version tag and CI builds a universal app and publishes the release:
+Push a version tag and CI builds a universal app, packages the DMG and publishes the release:
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0
