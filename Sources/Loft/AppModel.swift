@@ -8,7 +8,7 @@ final class AppModel: ObservableObject {
     @Published var settings: Settings {
         didSet {
             guard settings != oldValue else { return }
-            Storage.save(settings, to: Storage.configURL, privateFile: true)
+            Storage.saveSettings(settings)
             if settings.watchFolder != oldValue.watchFolder || settings.uploadScreenshots != oldValue.uploadScreenshots {
                 startWatching()
             }
@@ -25,7 +25,7 @@ final class AppModel: ObservableObject {
     private let historyLimit = 100
 
     init() {
-        settings = Storage.load(Settings.self, from: Storage.configURL) ?? Settings()
+        settings = Storage.loadSettings()
         uploads = (Storage.load([Upload].self, from: Storage.historyURL) ?? []).map {
             var upload = $0
             if upload.state == .uploading {

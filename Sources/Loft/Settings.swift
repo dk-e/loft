@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct Settings: Codable, Equatable {
     var accountID = ""
@@ -62,6 +63,8 @@ struct Upload: Codable, Identifiable, Equatable {
 }
 
 enum Storage {
+    private static let log = Logger(subsystem: "app.loft.Loft", category: "storage")
+
     static let folder: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let url = support.appendingPathComponent("Loft", isDirectory: true)
@@ -71,27 +74,75 @@ enum Storage {
            FileManager.default.fileExists(atPath: legacy.appendingPathComponent("config.json").path) {
             try? FileManager.default.moveItem(at: legacy, to: url)
         }
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }()
     static let configURL = folder.appendingPathComponent("config.json")
     static let historyURL = folder.appendingPathComponent("history.json")
 
+    // MARK: - Settings
+
+    /// Settings are kept in two places: the app's preferences (managed by macOS) and config.json.
+    /// Either one is enough to restore them, so losing one copy doesn't lose your keys.
+    private static let settingsDefaultsKey = "settings"
+
+    static func loadSettings() -> Settings {
+        let fromDefaults = UserDefaults.standard.data(forKey: settingsDefaultsKey).flatMap { decode(Settings.self, from: $0) }
+        let fromFile = load(Settings.self, from: configURL)
+        // Prefer a copy that has keys in it, then the preferences copy.
+        let candidates = [fromDefaults, fromFile].compactMap { $0 }
+        let settings = candidates.first(where: \.isConfigured) ?? candidates.first ?? Settings()
+        if settings != fromDefaults || settings != fromFile { saveSettings(settings) }
+        return settings
+    }
+
+    static func saveSettings(_ settings: Settings) {
+        if let data = encode(settings) {
+            UserDefaults.standard.set(data, forKey: settingsDefaultsKey)
+        }
+        save(settings, to: configURL, privateFile: true)
+    }
+
+    // MARK: - Files
+
     static func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            let data = try Data(contentsOf: url)
+            if let value = decode(type, from: data) { return value }
+            // Keep an unreadable file for inspection instead of overwriting it on the next save.
+            let aside = url.appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970))")
+            try? FileManager.default.moveItem(at: url, to: aside)
+            log.error("Couldn't decode \(url.lastPathComponent, privacy: .public); moved it to \(aside.lastPathComponent, privacy: .public)")
+        } catch {
+            log.error("Couldn't read \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+        return nil
+    }
+
+    static func save<T: Encodable>(_ value: T, to url: URL, privateFile: Bool = false) {
+        guard let data = encode(value) else { return }
+        do {
+            // Recreate the folder every time: if it is removed while Loft runs, saves must not fail silently.
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            if privateFile {
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+        } catch {
+            log.error("Couldn't save \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(type, from: data)
     }
 
-    static func save<T: Encodable>(_ value: T, to url: URL, privateFile: Bool = false) {
+    private static func encode<T: Encodable>(_ value: T) -> Data? {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
-        if privateFile {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        }
+        return try? encoder.encode(value)
     }
 }
