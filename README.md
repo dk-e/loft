@@ -80,7 +80,7 @@ git tag v0.1.0 && git push origin v0.1.0
 ## Notes
 
 - Uploads get a random 8-character name, e.g. `files.example.com/aB3xK9mQ.png`.
-- Settings and history live in `~/Library/Application Support/Loft/`. The config file holds your secret key and is readable only by you.
+- Settings are kept in two places, Loft's preferences (`~/Library/Preferences/app.loft.Loft.plist`) and `~/Library/Application Support/Loft/config.json`; if one is lost, Loft restores it from the other. Both hold your secret key and are readable only by you. Upload history lives in the same folder.
 
 ## License
 
