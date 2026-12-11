@@ -10,6 +10,8 @@ struct Settings: Codable, Equatable {
     var uploadScreenshots = true
     /// Off (default): the screenshot image itself goes on the clipboard and links live in the menu.
     var copyLinkInsteadOfFile = false
+    /// Install new releases as soon as they're found instead of offering them in the menu.
+    var autoInstallUpdates = false
 
     var isConfigured: Bool {
         !accountID.isEmpty && !accessKeyID.isEmpty && !secretAccessKey.isEmpty && !bucket.isEmpty
@@ -38,6 +40,7 @@ struct Settings: Codable, Equatable {
         watchFolder = try c.decodeIfPresent(String.self, forKey: .watchFolder) ?? d.watchFolder
         uploadScreenshots = try c.decodeIfPresent(Bool.self, forKey: .uploadScreenshots) ?? d.uploadScreenshots
         copyLinkInsteadOfFile = try c.decodeIfPresent(Bool.self, forKey: .copyLinkInsteadOfFile) ?? d.copyLinkInsteadOfFile
+        autoInstallUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoInstallUpdates) ?? d.autoInstallUpdates
     }
 }
 

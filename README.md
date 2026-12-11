@@ -51,6 +51,8 @@ Click the Loft icon, then the gear:
 
 Allow folder access when macOS asks. Loft watches the folder macOS saves screenshots to; change it in Settings if you use another.
 
+**Updates:** Loft checks GitHub for a new release at launch and every few hours, and offers it at the top of the menu. Turn on **Install updates automatically** to have it install and relaunch on its own, once no uploads are running. **Check Now** in Settings checks right away.
+
 **Copy link instead of file:** by default a new screenshot goes on the clipboard as an image. Turn this on to get its link instead.
 
 ## Build from source

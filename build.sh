@@ -2,9 +2,11 @@
 # Builds build/Loft.app.
 #   ./build.sh            build, install to ~/Applications and launch
 #   ./build.sh --release  universal (arm64 + x86_64) build only, used by CI
-# VERSION=1.2.3 sets the app version.
+# VERSION=1.2.3 sets the app version; it defaults to the latest git tag so local builds
+# aren't offered (or auto-installed) the release they were built from.
 set -euo pipefail
 cd "$(dirname "$0")"
+: "${VERSION:=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//' || true)}"
 
 APP=build/Loft.app
 FLAGS=(-c release)

@@ -18,9 +18,12 @@ struct LoftApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = AppModel()
+    private let updater = Updater()
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var cancellables: Set<AnyCancellable> = []
+    /// When the popover last closed, on the same clock as `NSEvent.timestamp` (seconds since boot).
+    private var popoverClosedAt: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -29,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let button = statusItem.button!
         let dropView = StatusDropView(frame: button.bounds)
         dropView.autoresizingMask = [.width, .height]
-        dropView.onClick = { [weak self] in self?.togglePopover() }
+        dropView.onClick = { [weak self] event in self?.togglePopover(for: event) }
         dropView.onDrop = { [weak self] urls in self?.model.uploadFiles(urls) }
         dropView.onTargeted = { [weak self] targeted in
             guard let self else { return }
@@ -37,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         button.addSubview(dropView)
 
-        let host = NSHostingController(rootView: PopoverView().environmentObject(model))
+        let host = NSHostingController(rootView: PopoverView().environmentObject(model).environmentObject(updater))
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
         popover.behavior = .transient
@@ -50,6 +53,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .store(in: &cancellables)
 
         model.startWatching()
+
+        updater.autoInstall = { [weak self] in self?.model.settings.autoInstallUpdates ?? false }
+        updater.canInstallNow = { [weak self] in
+            guard let self else { return false }
+            return self.model.activeCount == 0 && !self.popover.isShown
+        }
+        updater.start()
     }
 
     private var animationTimer: Timer?
@@ -73,10 +83,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.button?.image = StatusIcon.image(state: flash == .failure ? .failed : .idle)
     }
 
-    private func togglePopover() {
+    private func togglePopover(for event: NSEvent) {
         guard let button = statusItem.button else { return }
         if popover.isShown {
             popover.performClose(nil)
+        } else if popoverClosedAt >= event.timestamp {
+            // A transient popover dismisses itself on any click outside it, including this click on
+            // the menu bar icon. Depending on event ordering that can happen just before this handler
+            // runs, so without this check the same click would immediately reopen it.
+            return
         } else {
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -86,13 +101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        popoverClosedAt = ProcessInfo.processInfo.systemUptime
         statusItem.button?.highlight(false)
     }
 }
 
 /// Sits on top of the menu bar button: handles clicks and accepts files dropped onto the icon.
 final class StatusDropView: NSView {
-    var onClick: (() -> Void)?
+    var onClick: ((NSEvent) -> Void)?
     var onDrop: (([URL]) -> Void)?
     var onTargeted: ((Bool) -> Void)?
 
@@ -103,8 +119,8 @@ final class StatusDropView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func mouseDown(with event: NSEvent) { onClick?() }
-    override func rightMouseDown(with event: NSEvent) { onClick?() }
+    override func mouseDown(with event: NSEvent) { onClick?(event) }
+    override func rightMouseDown(with event: NSEvent) { onClick?(event) }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         onTargeted?(true)
