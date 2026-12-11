@@ -57,6 +57,8 @@ struct PopoverView: View {
                 .padding(.horizontal, 14).padding(.top, 10)
             }
 
+            UpdateBanner()
+
             DropZone().padding(12)
 
             if model.uploads.isEmpty {
@@ -268,6 +270,74 @@ private struct Thumbnail: View {
     }
 }
 
+/// Shown above the drop zone when a newer release is waiting to be installed.
+private struct UpdateBanner: View {
+    @EnvironmentObject private var updater: Updater
+
+    var body: some View {
+        switch updater.state {
+        case .available(let release):
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                Text("Loft \(release.version) is available").font(.callout)
+                Spacer()
+                Button("Install") { updater.install(release) }.controlSize(.small)
+            }
+            .padding(.horizontal, 14).padding(.top, 10)
+        case .installing(let release):
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Installing Loft \(release.version)…").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14).padding(.top, 10)
+        default:
+            EmptyView()
+        }
+    }
+}
+
+/// Current version, update status and the matching action, for the Settings screen.
+private struct UpdateStatus: View {
+    @EnvironmentObject private var updater: Updater
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(isError ? Color.red : Color.secondary)
+                .lineLimit(2)
+                .help(message)
+            Spacer()
+            switch updater.state {
+            case .checking, .installing:
+                ProgressView().controlSize(.small)
+            case .available(let release):
+                Button("Install") { updater.install(release) }.controlSize(.small)
+            default:
+                Button("Check Now") { Task { await updater.check(userInitiated: true) } }.controlSize(.small)
+            }
+        }
+    }
+
+    private var isError: Bool {
+        if case .failed = updater.state { return true }
+        return false
+    }
+
+    private var message: String {
+        let current = "Loft \(Updater.currentVersion)"
+        switch updater.state {
+        case .idle: return current
+        case .checking: return "\(current) · Checking…"
+        case .upToDate: return "\(current) · Up to date"
+        case .available(let release): return "Loft \(release.version) is available"
+        case .installing(let release): return "Installing Loft \(release.version)…"
+        case .failed(let error): return error
+        }
+    }
+}
+
 private struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     var done: () -> Void
@@ -306,6 +376,11 @@ private struct SettingsView: View {
                      : "New screenshots are copied as files. Copy links from the list.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            section("Updates") {
+                Toggle("Install updates automatically", isOn: $model.settings.autoInstallUpdates)
+                UpdateStatus()
             }
 
             Toggle("Open at login", isOn: $launchAtLogin)
