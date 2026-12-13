@@ -42,7 +42,7 @@ Serve it over HTTPS. Most platforms do this for you. The session cookie lasts 30
 - **Preview** images, video, audio, PDFs and text or code files. Use ← and → to step through them.
 - **Upload** by dragging files or whole folders onto the page, or with **New**. Big files go up in parts and show progress.
 - **Organise**: new folders, rename, move (or drag onto a folder or breadcrumb), delete.
-- **Public or private**: uploaded images and videos are public; everything else is private. Change either with "Make private" or "Make public". The **Private** view lists private files.
+- **Public or private**: each upload is public or private depending on its type. Choose which in **Settings**. Change a file later with "Make private" or "Make public". The **Private** view lists private files.
 - **Share** expiring links (1 hour to 7 days), or copy the public link of a public file.
 - **Download** a file, or a zip of folders and selections.
 
@@ -59,7 +59,7 @@ Keyboard: `/` search, arrows to move, `Space` preview, `Enter` open, `F2` rename
 
 R2 can only make a whole bucket public, so the drive keeps private files under a hidden `_private/` folder in the bucket. In the drive they sit next to your public files, marked with a lock.
 
-- **Uploads**: images and videos are public. Everything else (documents, text, audio, archives) is private.
+- **Uploads**: by default, images and videos are public and everything else is private. To change this, open **Settings** (the sliders button at the top) and choose Public or Private for Images, Videos, Audio, Documents, Archives and everything else. Settings are stored in the bucket, at `_private/.loft/settings.json`, so every device and every copy of the drive uses the same ones.
 - **Changing visibility**: "Make private" or "Make public" moves the file between the two areas. Its old link stops working within a few seconds.
 - **How private files stay private**: a Cloudflare firewall rule on your public domain blocks every path that starts with `/_private`. The drive opens private files with signed links, which bypass the public domain.
 - **Files from the menu bar app**: these are always public, since the app exists to make shareable links.

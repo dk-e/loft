@@ -727,6 +727,13 @@ a.crumb.drop-hover { background: var(--accent-soft); color: var(--accent-text); 
 .picker-list button .chev { margin-left: auto; width: 16px; height: 16px; color: var(--faint); }
 .picker-empty { padding: 40px 12px; text-align: center; color: var(--faint); font-size: 13px; }
 
+.settings-list { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-bottom: 4px; }
+.setting-row { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 14px; }
+.setting-row + .setting-row { border-top: 1px solid var(--border); }
+.setting-row > span { flex: 1; font-weight: 500; }
+.segmented.text button { width: auto; gap: 6px; padding: 0 10px; font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; }
+.segmented.text button .i { width: 14px; height: 14px; }
+
 /* MARK: Viewer */
 
 .viewer {

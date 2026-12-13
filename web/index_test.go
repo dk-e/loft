@@ -18,23 +18,12 @@ func TestPrivateKeyMapping(t *testing.T) {
 }
 
 func TestPrivateAreaIsNotAddressable(t *testing.T) {
-	for _, k := range []string{"_private", "_private/", "_private/x.txt"} {
+	for _, k := range []string{"_private", "_private/", "_private/x.txt", ".loft/settings.json"} {
 		if validKey(k) {
 			t.Errorf("%q should be rejected", k)
 		}
 	}
 	if !validKey("_privateish/x.txt") {
 		t.Error("only the exact prefix is reserved")
-	}
-}
-
-func TestMediaIsPublicByDefault(t *testing.T) {
-	for name, media := range map[string]bool{
-		"a.PNG": true, "b.jpeg": true, "c.mov": true, "d.mp4": true, "e.heic": true,
-		"f.pdf": false, "g.txt": false, "h.zip": false, "i.mp3": false, "noext": false,
-	} {
-		if isMedia(name) != media {
-			t.Errorf("isMedia(%q) = %v, want %v", name, !media, media)
-		}
 	}
 }
