@@ -19,10 +19,11 @@ To build a binary instead: `go build -o loft-web .`, then run `./loft-web`.
 
 ## Deploy it
 
-It runs on [Vercel](https://vercel.com) as a Go server, with no extra config. This setup lives at <https://drive.dann.my>, and `files.dann.my/` redirects there.
+It runs on [Vercel](https://vercel.com) as a Go server. This setup lives at <https://drive.dann.my>, and `files.dann.my/` redirects there. Pushes to GitHub deploy it too.
+
+In the Vercel project, set Root Directory to `web` and add `GOFLAGS=-buildvcs=false` (Go can't read the git checkout Vercel builds from). Then run these from the repo root, not `web/`:
 
 ```sh
-cd web
 vercel link
 vercel env add LOFT_PASSWORD production   # and each variable below
 vercel deploy --prod
