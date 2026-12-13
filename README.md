@@ -55,6 +55,16 @@ Allow folder access when macOS asks. Loft watches the folder macOS saves screens
 
 **Copy link instead of file:** by default a new screenshot goes on the clipboard as an image. Turn this on to get its link instead.
 
+## Web drive
+
+`web/` is a private, Google Drive–style web app for the same bucket. Browse, search, preview, upload, move, share and delete your files from any browser. On a Mac with Loft set up, run it with:
+
+```sh
+cd web && go run .
+```
+
+Then open <http://localhost:8080>. To deploy it with a password, see [web/README.md](web/README.md).
+
 ## Build from source
 
 Requires Swift 5.10+ (Xcode or `xcode-select --install`).
