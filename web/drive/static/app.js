@@ -65,7 +65,7 @@ function plural(n, word) { return numberFmt.format(n) + " " + word + (n === 1 ? 
 
 function encodePath(key) { return key.split("/").map(encodeURIComponent).join("/"); }
 const fileQuery = (f) => "key=" + encodeURIComponent(f.key) + (f.private ? "&p=1" : "");
-const rawURL = (f, download) => "/api/raw?" + fileQuery(f) + (download ? "&dl=1" : "");
+const rawURL = (f, download) => "/_loft/api/raw?" + fileQuery(f) + (download ? "&dl=1" : "");
 // Private files have no public link: the public domain blocks them.
 const publicLink = (f) => S.publicURL && !f.private ? S.publicURL + "/" + encodePath(f.key) : "";
 const folderHref = (prefix) => prefix ? "#/f/" + encodePath(prefix) : "#/";
@@ -245,7 +245,7 @@ async function api(path, { method = "GET", body } = {}) {
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== "/api/login") {
+  if (res.status === 401 && path !== "/_loft/api/login") {
     showLogin();
     throw new Error("Signed out");
   }
@@ -260,7 +260,7 @@ async function load({ fresh = false, quiet = false } = {}) {
   btn.classList.add("on");
   loading = (async () => {
     try {
-      const data = await api("/api/objects" + (fresh ? "?fresh=1" : ""));
+      const data = await api("/_loft/api/objects" + (fresh ? "?fresh=1" : ""));
       buildModel(data.objects || []);
       S.loaded = true;
       S.loadedAt = Date.now();
@@ -811,7 +811,7 @@ async function setVisibility(items, makePrivate) {
   const files = filesIn(items).filter((f) => f.private !== makePrivate);
   if (!files.length) return;
   try {
-    await api("/api/visibility", { method: "POST", body: { keys: items.map((i) => i.key), private: makePrivate } });
+    await api("/_loft/api/visibility", { method: "POST", body: { keys: items.map((i) => i.key), private: makePrivate } });
     const what = files.length === 1 ? `“${files[0].name}” is` : `${plural(files.length, "file")} are`;
     toast(`${what} now ${makePrivate ? "private" : "public"}`);
   } catch (err) {
@@ -913,7 +913,7 @@ function newFolderDialog(dir) {
     check: (name) => siblingNames(dir).has(name.toLowerCase()) ? "Something with that name is already here" : null,
     action: async (name) => {
       const key = dir + name + "/";
-      await api("/api/folder", { method: "POST", body: { key } });
+      await api("/_loft/api/folder", { method: "POST", body: { key } });
       S.pendingSelect = key;
       await load();
       toast("Folder created");
@@ -932,7 +932,7 @@ function renameDialog(item) {
     action: async (name) => {
       if (name === item.name) return;
       const to = dir + name + (item.type === "folder" ? "/" : "");
-      await api("/api/move", { method: "POST", body: { moves: [{ from: item.key, to }] } });
+      await api("/_loft/api/move", { method: "POST", body: { moves: [{ from: item.key, to }] } });
       S.pendingSelect = to;
       await load();
       toast("Renamed");
@@ -951,7 +951,7 @@ function deleteDialog(items) {
       label: "Delete", kind: "danger",
       run: async () => {
         try {
-          await api("/api/delete", { method: "POST", body: { keys: items.map((i) => i.key) } });
+          await api("/_loft/api/delete", { method: "POST", body: { keys: items.map((i) => i.key) } });
           toast(items.length === 1 ? "Deleted" : `Deleted ${items.length} items`);
         } catch (err) {
           toast(err.message, { error: true });
@@ -1008,7 +1008,7 @@ async function moveInto(items, dest) {
   const moves = items.map((i) => ({ from: i.key, to: dest + i.name + (i.type === "folder" ? "/" : "") }))
     .filter((m) => m.from !== m.to && !(m.from.endsWith("/") && dest.startsWith(m.from)));
   if (!moves.length) return;
-  await api("/api/move", { method: "POST", body: { moves } });
+  await api("/_loft/api/move", { method: "POST", body: { moves } });
   clearSelection();
   await load();
   toast((moves.length === 1 ? "Moved" : `Moved ${moves.length} items`) + " to " + (dest ? dest.slice(0, -1).split("/").pop() : "My files"));
@@ -1023,7 +1023,7 @@ function shareDialog(file) {
   const make = async () => {
     copyBtn.disabled = true;
     try {
-      const r = await api("/api/share", { method: "POST", body: { key: file.key, private: file.private, seconds: chosen } });
+      const r = await api("/_loft/api/share", { method: "POST", body: { key: file.key, private: file.private, seconds: chosen } });
       input.value = r.url;
       note.textContent = "Anyone with this link can open the file until " + fullFmt.format(r.expires) + ".";
       copyBtn.disabled = false;
@@ -1059,10 +1059,120 @@ async function downloadItems(items) {
   if (items.length === 1 && items[0].type === "file") return download(rawURL(items[0], true));
   const name = items.length === 1 ? items[0].name : "Loft " + new Date().toISOString().slice(0, 10);
   try {
-    const r = await api("/api/zip", { method: "POST", body: { keys: items.map((i) => i.key), name } });
-    download(r.url);
-    toast("Preparing zip…");
+    await downloadZip(items, name);
   } catch (err) { toast(err.message, { error: true }); }
+}
+
+// MARK: - Zip
+
+// Zips are built in the browser from files fetched straight from R2, so they
+// don't pass through (or time out on) the server. Files are stored, not
+// compressed: most are photos and videos, which don't shrink.
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+
+function crc32(crc, bytes) {
+  crc = ~crc;
+  for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return ~crc >>> 0;
+}
+
+function dosTime(ms) {
+  const d = new Date(ms || Date.now());
+  return {
+    time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
+    date: ((Math.max(d.getFullYear(), 1980) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(),
+  };
+}
+
+function zipEntries(items) {
+  const entries = [], used = new Set();
+  for (const item of items) {
+    const base = item.type === "folder" ? item.parent : item.dir; // names are relative to the selection's parent
+    const files = item.type === "file" ? [item] : S.files.filter((f) => f.key.startsWith(item.key));
+    for (const file of files) {
+      const rel = file.key.slice(base.length);
+      let path = rel;
+      for (let n = 2; used.has(path); n++) { const [stem, ext] = splitName(rel); path = `${stem} (${n})${ext}`; }
+      used.add(path);
+      entries.push({ path, file });
+    }
+  }
+  return entries;
+}
+
+async function downloadZip(items, name) {
+  const entries = zipEntries(items);
+  if (!entries.length) throw new Error("Nothing to download");
+  const total = entries.reduce((n, e) => n + e.file.size, 0);
+  if (total >= 0xffffffff || entries.length >= 0xffff) throw new Error("That's too much for one zip (the limit is 4 GB). Download fewer files at a time.");
+  toast(`Zipping ${plural(entries.length, "file")} (${formatSize(total)})…`);
+
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+  for (const { path, file } of entries) {
+    const res = await fetch(rawURL(file));
+    if (!res.ok) throw new Error(`Couldn't fetch “${file.name}” (${res.status})`);
+    const nameBytes = enc.encode(path);
+    const { time, date } = dosTime(file.modified);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0808, true); // sizes follow the data; names are UTF-8
+    local.setUint16(10, time, true);
+    local.setUint16(12, date, true);
+    local.setUint16(26, nameBytes.length, true);
+
+    let crc = 0, size = 0;
+    const chunks = [];
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      crc = crc32(crc, value);
+      size += value.length;
+      chunks.push(value);
+    }
+    const descriptor = new DataView(new ArrayBuffer(16));
+    descriptor.setUint32(0, 0x08074b50, true);
+    descriptor.setUint32(4, crc, true);
+    descriptor.setUint32(8, size, true);
+    descriptor.setUint32(12, size, true);
+    // One Blob per file lets the browser move finished files out of memory.
+    parts.push(new Blob([local, nameBytes, ...chunks, descriptor]));
+
+    const entry = new DataView(new ArrayBuffer(46));
+    entry.setUint32(0, 0x02014b50, true);
+    entry.setUint16(4, 20, true);
+    entry.setUint16(6, 20, true);
+    entry.setUint16(8, 0x0808, true);
+    entry.setUint16(12, time, true);
+    entry.setUint16(14, date, true);
+    entry.setUint32(16, crc, true);
+    entry.setUint32(20, size, true);
+    entry.setUint32(24, size, true);
+    entry.setUint16(28, nameBytes.length, true);
+    entry.setUint32(42, offset, true);
+    central.push(entry, nameBytes);
+    offset += 30 + nameBytes.length + size + 16;
+  }
+  const centralSize = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, centralSize, true);
+  end.setUint32(16, offset, true);
+
+  const url = URL.createObjectURL(new Blob([...parts, ...central, end], { type: "application/zip" }));
+  const a = h("a", { href: url, download: name + ".zip" });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 // MARK: - Settings
@@ -1070,7 +1180,7 @@ async function downloadItems(items) {
 async function settingsDialog() {
   let settings;
   try {
-    settings = S.settings = await api("/api/settings");
+    settings = S.settings = await api("/_loft/api/settings");
   } catch (err) {
     return toast(err.message, { error: true });
   }
@@ -1097,7 +1207,7 @@ async function settingsDialog() {
       label: "Save", kind: "primary",
       run: async () => {
         try {
-          S.settings = await api("/api/settings", { method: "PUT", body: { privateByDefault: chosen } });
+          S.settings = await api("/_loft/api/settings", { method: "PUT", body: { privateByDefault: chosen } });
           toast("Settings saved");
         } catch (err) { error.textContent = err.message; return false; }
       },
@@ -1174,7 +1284,7 @@ function renderViewer() {
     case "code":
     case "text":
       node = h("div", { class: "spinner" });
-      fetch("/api/text?" + fileQuery(f)).then(async (res) => {
+      fetch("/_loft/api/text?" + fileQuery(f)).then(async (res) => {
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "Couldn't load file");
         const text = await res.text();
         if (V.list[V.index] !== f) return;
@@ -1269,43 +1379,63 @@ function pump() {
   }
 }
 
-function startUpload(u) {
+// Sends one PUT straight to R2 with progress, resolving to the response's ETag.
+function putToR2(u, url, body, contentType, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    u.xhr = xhr;
+    xhr.open("PUT", url);
+    if (contentType) xhr.setRequestHeader("Content-Type", contentType);
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    xhr.onload = () => xhr.status >= 200 && xhr.status < 300
+      ? resolve(xhr.getResponseHeader("ETag"))
+      : reject(new Error(`Upload failed (R2 ${xhr.status})`));
+    xhr.onerror = () => reject(new Error("Network error"));
+    xhr.onabort = () => reject(new Error("Cancelled"));
+    xhr.send(body);
+  });
+}
+
+// The server hands out signed URLs and the file goes straight to R2, in parts
+// when it's large.
+async function startUpload(u) {
   U.active++;
-  u.status = "uploading";
-  u.error = null;
-  u.loaded = 0;
-  const xhr = new XMLHttpRequest();
-  u.xhr = xhr;
-  xhr.open("PUT", "/api/upload?key=" + encodeURIComponent(u.key) + "&visibility=" + (u.private ? "private" : "public"));
-  xhr.setRequestHeader("X-Loft", "1");
-  xhr.setRequestHeader("Content-Type", u.file.type || "application/octet-stream");
-  xhr.upload.onprogress = (e) => { u.loaded = e.loaded; drawUploads(); };
-  const finish = (status, error) => {
-    U.active--;
-    u.status = status;
-    u.error = error;
-    u.xhr = null;
-    if (status === "done") {
-      u.loaded = u.file.size;
-      let obj = { k: u.key, s: u.file.size, m: Date.now() };
-      try { obj = JSON.parse(xhr.responseText); } catch {}
-      u.private = !!obj.p;
-      S.objects.push(obj);
-      refreshSoon();
+  Object.assign(u, { status: "uploading", error: null, loaded: 0, cancelled: false });
+  drawUploads();
+  let plan;
+  try {
+    plan = await api("/_loft/api/uploads", { method: "POST", body: {
+      key: u.key, size: u.file.size, contentType: u.file.type, visibility: u.private ? "private" : "public" } });
+    u.private = plan.private;
+    if (u.cancelled) throw new Error("Cancelled");
+    let parts;
+    if (plan.uploadId) {
+      parts = [];
+      for (let i = 0; i < plan.urls.length; i++) {
+        const start = i * plan.partSize;
+        const etag = await putToR2(u, plan.urls[i], u.file.slice(start, start + plan.partSize), null,
+          (n) => { u.loaded = start + n; drawUploads(); });
+        parts.push({ n: i + 1, etag });
+      }
+    } else {
+      await putToR2(u, plan.url, u.file, plan.contentType, (n) => { u.loaded = n; drawUploads(); });
     }
+    const obj = await api("/_loft/api/uploads/finish", { method: "POST", body: {
+      key: u.key, private: plan.private, uploadId: plan.uploadId, parts } });
+    Object.assign(u, { status: "done", loaded: u.file.size });
+    S.objects.push(obj);
+    refreshSoon();
+  } catch (err) {
+    Object.assign(u, { status: "failed", error: err.message });
+    if (plan?.uploadId) {
+      api("/_loft/api/uploads/abort", { method: "POST", body: { key: u.key, private: plan.private, uploadId: plan.uploadId } }).catch(() => {});
+    }
+  } finally {
+    U.active--;
+    u.xhr = null;
     pump();
     drawUploads();
-  };
-  xhr.onload = () => {
-    if (xhr.status >= 200 && xhr.status < 300) return finish("done");
-    let msg = xhr.statusText || "Upload failed";
-    try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
-    if (xhr.status === 401) showLogin();
-    finish("failed", msg);
-  };
-  xhr.onerror = () => finish("failed", "Network error");
-  xhr.onabort = () => finish("failed", "Cancelled");
-  xhr.send(u.file);
+  }
 }
 
 const refreshSoon = debounce(() => { buildModel(S.objects); render({ keepScroll: true }); }, 250);
@@ -1341,7 +1471,9 @@ function uploadRow(u) {
   } else {
     status = h("small", { text: u.status === "queued" ? "Waiting…" : `${formatSize(u.loaded)} of ${formatSize(u.file.size)}` });
     end = h("button", { class: "icon-btn small", title: "Cancel", onclick: () => {
-      if (u.xhr) u.xhr.abort(); else { u.status = "failed"; u.error = "Cancelled"; drawUploads(); }
+      u.cancelled = true;
+      if (u.xhr) u.xhr.abort();
+      else if (u.status === "queued") { u.status = "failed"; u.error = "Cancelled"; drawUploads(); }
     } }, icon("x"));
   }
   const bar = u.status === "uploading" ? h("div", { class: "up-bar" }, h("div")) : null;
@@ -1528,7 +1660,7 @@ function setupEvents() {
   $("#theme-button").addEventListener("click", toggleTheme);
   $("#settings-button").addEventListener("click", settingsDialog);
   $("#logout-button").addEventListener("click", async () => {
-    await api("/api/logout", { method: "POST" }).catch(() => {});
+    await api("/_loft/api/logout", { method: "POST" }).catch(() => {});
     showLogin();
   });
   $("#menu-button").addEventListener("click", () => $("#app").classList.toggle("nav-open"));
@@ -1720,7 +1852,7 @@ function setupLogin() {
     err.textContent = "";
     button.disabled = true;
     try {
-      await api("/api/login", { method: "POST", body: { password: $("#login-password").value } });
+      await api("/_loft/api/login", { method: "POST", body: { password: $("#login-password").value } });
       $("#login").hidden = true;
       await start();
     } catch (error) {
@@ -1736,7 +1868,7 @@ function setupLogin() {
 
 async function start() {
   $("#app").hidden = false;
-  api("/api/settings").then((settings) => (S.settings = settings)).catch(() => {});
+  api("/_loft/api/settings").then((settings) => (S.settings = settings)).catch(() => {});
   $("#logout-button").hidden = !S.authRequired;
   S.route = parseRoute();
   render();
@@ -1750,7 +1882,7 @@ async function boot() {
   setupEvents();
   setupDragAndDrop();
   try {
-    const s = await api("/api/session");
+    const s = await api("/_loft/api/session");
     Object.assign(S, { bucket: s.bucket, publicURL: s.publicURL, authRequired: s.authRequired });
     if (s.authRequired && !s.authed) return showLogin();
     await start();

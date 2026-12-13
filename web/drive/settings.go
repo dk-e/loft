@@ -1,4 +1,4 @@
-package main
+package drive
 
 import (
 	"bytes"
@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 )
 
 // The drive's own data sits in the private area, out of the public domain's
@@ -47,20 +46,14 @@ func (s Settings) normalized() (Settings, error) {
 	return out, nil
 }
 
+// SettingsStore reads settings from the bucket on every request rather than
+// caching them: on serverless hosts several copies of the server run at once,
+// and a cached copy would miss changes saved through another one.
 type SettingsStore struct {
 	r2 *R2
-
-	mu     sync.Mutex
-	loaded bool
-	cached Settings
 }
 
 func (st *SettingsStore) Get(ctx context.Context) (Settings, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.loaded {
-		return st.cached, nil
-	}
 	s := defaultSettings()
 	resp, err := st.r2.Get(ctx, settingsKey, "")
 	switch {
@@ -74,11 +67,8 @@ func (st *SettingsStore) Get(ctx context.Context) (Settings, error) {
 		if err != nil {
 			return s, fmt.Errorf("reading settings: %w", err)
 		}
-		if s, err = stored.normalized(); err != nil {
-			return s, err
-		}
+		return stored.normalized()
 	}
-	st.cached, st.loaded = s, true
 	return s, nil
 }
 
@@ -88,13 +78,7 @@ func (st *SettingsStore) Set(ctx context.Context, s Settings) (Settings, error) 
 		return s, err
 	}
 	data, _ := json.MarshalIndent(s, "", "  ")
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if err := st.r2.Put(ctx, settingsKey, "application/json", bytes.NewReader(data), int64(len(data))); err != nil {
-		return s, err
-	}
-	st.cached, st.loaded = s, true
-	return s, nil
+	return s, st.r2.Put(ctx, settingsKey, "application/json", bytes.NewReader(data), int64(len(data)))
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {

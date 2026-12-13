@@ -63,7 +63,7 @@ Allow folder access when macOS asks. Loft watches the folder macOS saves screens
 cd web && go run .
 ```
 
-Then open <http://localhost:8080>. To deploy it with a password, see [web/README.md](web/README.md).
+Then open <http://localhost:8080>. The hosted copy is at <https://drive.dann.my>, on Vercel. To deploy your own, see [web/README.md](web/README.md).
 
 ## Build from source
 

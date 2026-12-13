@@ -1,3 +1,3 @@
 .git
-*_test.go
+**/*_test.go
 loft-web

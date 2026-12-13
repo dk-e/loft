@@ -1,4 +1,4 @@
-package main
+package drive
 
 import (
 	"bytes"
@@ -18,8 +18,8 @@ import (
 	"time"
 )
 
-// R2 is a small S3 (SigV4) client covering what the drive needs: list, get, put
-// (single and multipart), copy, delete and presigned URLs. It talks to Cloudflare
+// R2 is a small S3 (SigV4) client covering what the drive needs: list, get, put,
+// multipart uploads, copy, delete and presigned URLs. It talks to Cloudflare
 // R2 but works against any S3-compatible endpoint.
 type R2 struct {
 	endpoint  *url.URL // scheme and host only
@@ -64,9 +64,6 @@ func IsNotFound(err error) bool {
 const (
 	unsignedPayload = "UNSIGNED-PAYLOAD"
 	emptySHA256     = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	// Files above this go up in parts. R2 wants every part but the last to be the same size.
-	multipartThreshold = 64 << 20
-	partSize           = 16 << 20
 )
 
 func NewR2(endpoint, bucket, accessKey, secretKey string) (*R2, error) {
@@ -132,14 +129,8 @@ func (c *R2) Get(ctx context.Context, key, rangeHeader string) (*http.Response, 
 	return c.do(ctx, http.MethodGet, key, nil, h, nil, emptySHA256)
 }
 
-// Put streams size bytes from body into key, in parts when the file is large.
+// Put stores a small object the server writes itself (folder markers, settings).
 func (c *R2) Put(ctx context.Context, key, contentType string, body io.Reader, size int64) error {
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	if size > multipartThreshold {
-		return c.putMultipart(ctx, key, contentType, body)
-	}
 	h := http.Header{"Content-Type": {contentType}}
 	resp, err := c.do(ctx, http.MethodPut, key, nil, h, &sizedReader{body, size}, unsignedPayload)
 	if err != nil {
@@ -149,67 +140,58 @@ func (c *R2) Put(ctx context.Context, key, contentType string, body io.Reader, s
 	return nil
 }
 
-func (c *R2) putMultipart(ctx context.Context, key, contentType string, body io.Reader) (err error) {
+// Head returns an object's size and modification time.
+func (c *R2) Head(ctx context.Context, key string) (Object, error) {
+	resp, err := c.do(ctx, http.MethodHead, key, nil, nil, nil, emptySHA256)
+	if err != nil {
+		return Object{}, err
+	}
+	resp.Body.Close()
+	modified, _ := http.ParseTime(resp.Header.Get("Last-Modified"))
+	return Object{Key: key, Size: resp.ContentLength, Modified: modified.UnixMilli()}, nil
+}
+
+type Part struct {
+	Number int    `json:"n"`
+	ETag   string `json:"etag"`
+}
+
+func (c *R2) CreateMultipart(ctx context.Context, key, contentType string) (string, error) {
 	resp, err := c.do(ctx, http.MethodPost, key, url.Values{"uploads": {""}},
 		http.Header{"Content-Type": {contentType}}, nil, emptySHA256)
 	if err != nil {
-		return err
+		return "", err
 	}
+	defer resp.Body.Close()
 	var started struct{ UploadId string }
-	err = xml.NewDecoder(resp.Body).Decode(&started)
-	resp.Body.Close()
-	if err != nil || started.UploadId == "" {
-		return fmt.Errorf("starting multipart upload: %v", err)
+	if err := xml.NewDecoder(resp.Body).Decode(&started); err != nil || started.UploadId == "" {
+		return "", fmt.Errorf("starting multipart upload: %v", err)
 	}
-	uploadID := started.UploadId
-	defer func() {
-		if err != nil {
-			// Don't leave half an upload (and its storage bill) behind.
-			if r, abortErr := c.do(context.Background(), http.MethodDelete, key,
-				url.Values{"uploadId": {uploadID}}, nil, nil, emptySHA256); abortErr == nil {
-				r.Body.Close()
-			}
-		}
-	}()
+	return started.UploadId, nil
+}
 
-	type part struct {
-		PartNumber int
-		ETag       string
-	}
-	var parts []part
-	buf := make([]byte, partSize)
-	for n := 1; ; n++ {
-		read, readErr := io.ReadFull(body, buf)
-		if read == 0 && n > 1 {
-			break
-		}
-		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-			return readErr
-		}
-		q := url.Values{"partNumber": {strconv.Itoa(n)}, "uploadId": {uploadID}}
-		r, err := c.do(ctx, http.MethodPut, key, q, nil, bytes.NewReader(buf[:read]), unsignedPayload)
-		if err != nil {
-			return fmt.Errorf("uploading part %d: %w", n, err)
-		}
-		r.Body.Close()
-		parts = append(parts, part{n, r.Header.Get("ETag")})
-		if readErr != nil { // short read: that was the last part
-			break
-		}
-	}
-
+func (c *R2) CompleteMultipart(ctx context.Context, key, uploadID string, parts []Part) error {
 	var doc bytes.Buffer
 	doc.WriteString("<CompleteMultipartUpload>")
 	for _, p := range parts {
-		fmt.Fprintf(&doc, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", p.PartNumber, xmlEscape(p.ETag))
+		fmt.Fprintf(&doc, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", p.Number, xmlEscape(p.ETag))
 	}
 	doc.WriteString("</CompleteMultipartUpload>")
-	r, err := c.do(ctx, http.MethodPost, key, url.Values{"uploadId": {uploadID}},
+	resp, err := c.do(ctx, http.MethodPost, key, url.Values{"uploadId": {uploadID}},
 		http.Header{"Content-Type": {"application/xml"}}, bytes.NewReader(doc.Bytes()), sha256Hex(doc.Bytes()))
 	if err != nil {
 		return err
 	}
-	return checkEmbeddedError(r)
+	return checkEmbeddedError(resp)
+}
+
+func (c *R2) AbortMultipart(ctx context.Context, key, uploadID string) error {
+	resp, err := c.do(ctx, http.MethodDelete, key, url.Values{"uploadId": {uploadID}}, nil, nil, emptySHA256)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // Copy duplicates src to dst inside the bucket.

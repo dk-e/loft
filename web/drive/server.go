@@ -1,11 +1,8 @@
-package main
+package drive
 
 import (
-	"archive/zip"
 	"context"
-	"crypto/rand"
 	"embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -31,21 +28,8 @@ type Server struct {
 	auth     *Auth
 	settings *SettingsStore
 
-	zipMu   sync.Mutex
-	zips    map[string]zipTicket
-	mux     *http.ServeMux
-	started time.Time
-}
-
-type zipTicket struct {
-	filename string
-	entries  []zipEntry
-	expires  time.Time
-}
-
-type zipEntry struct {
-	key, name string // storage key, name in the archive
-	modified  int64
+	mux *http.ServeMux
+	csp string
 }
 
 const (
@@ -55,43 +39,59 @@ const (
 	workerCount   = 8
 	maxShareTime  = 7 * 24 * time.Hour // the longest a presigned URL can live
 	linkSignEvery = time.Hour          // raw links are re-signed hourly so browsers can cache them
+
+	// Files go from the browser straight to R2. Larger ones go in parts, which
+	// R2 needs to be equal in size (bar the last) and at most 10,000 of.
+	singleUploadMax = 100 << 20
+	minPartSize     = 16 << 20
+	maxParts        = 10000
+	uploadLinkLife  = 6 * time.Hour
 )
 
-func NewServer(cfg Config, r2 *R2) *Server {
+// Everything the drive serves, apart from the page itself, lives under this
+// prefix so it can share a domain with the bucket's public files.
+const routePrefix = "/_loft"
+
+func New(cfg Config) (*Server, error) {
+	r2, err := NewR2(cfg.Endpoint, cfg.Bucket, cfg.AccessKey, cfg.SecretKey)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{cfg: cfg, r2: r2, index: NewIndex(r2), auth: NewAuth(cfg.Password, cfg.SecretKey),
-		settings: &SettingsStore{r2: r2},
-		zips:     map[string]zipTicket{}, mux: http.NewServeMux(), started: time.Now()}
+		settings: &SettingsStore{r2: r2}, mux: http.NewServeMux()}
+	// The browser talks to R2 directly for uploads and zip downloads.
+	s.csp = "default-src 'self'; script-src 'self'; style-src 'self'; " +
+		"img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src 'self' https:; " +
+		"connect-src 'self' " + r2.endpoint.String() + "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 	static, _ := fs.Sub(staticFiles, "static")
-	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	s.mux.Handle("GET "+routePrefix+"/static/", http.StripPrefix(routePrefix+"/static/", http.FileServerFS(static)))
 	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, static, "index.html")
 	})
 
-	s.mux.HandleFunc("GET /api/session", s.handleSession)
-	s.mux.HandleFunc("POST /api/login", s.handleLogin)
-	s.mux.HandleFunc("POST /api/logout", s.handleLogout)
-	s.mux.HandleFunc("GET /api/objects", s.private(s.handleObjects))
-	s.mux.HandleFunc("GET /api/raw", s.private(s.handleRaw))
-	s.mux.HandleFunc("GET /api/text", s.private(s.handleText))
-	s.mux.HandleFunc("PUT /api/upload", s.private(s.handleUpload))
-	s.mux.HandleFunc("POST /api/folder", s.private(s.handleFolder))
-	s.mux.HandleFunc("POST /api/move", s.private(s.handleMove))
-	s.mux.HandleFunc("POST /api/delete", s.private(s.handleDelete))
-	s.mux.HandleFunc("POST /api/visibility", s.private(s.handleVisibility))
-	s.mux.HandleFunc("GET /api/settings", s.private(s.handleGetSettings))
-	s.mux.HandleFunc("PUT /api/settings", s.private(s.handlePutSettings))
-	s.mux.HandleFunc("POST /api/share", s.private(s.handleShare))
-	s.mux.HandleFunc("POST /api/zip", s.private(s.handleZipTicket))
-	s.mux.HandleFunc("GET /api/zip/{ticket}/{name}", s.private(s.handleZip))
-	return s
+	s.mux.HandleFunc("GET "+routePrefix+"/api/session", s.handleSession)
+	s.mux.HandleFunc("POST "+routePrefix+"/api/login", s.handleLogin)
+	s.mux.HandleFunc("POST "+routePrefix+"/api/logout", s.handleLogout)
+	s.mux.HandleFunc("GET "+routePrefix+"/api/objects", s.private(s.handleObjects))
+	s.mux.HandleFunc("GET "+routePrefix+"/api/raw", s.private(s.handleRaw))
+	s.mux.HandleFunc("GET "+routePrefix+"/api/text", s.private(s.handleText))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/uploads", s.private(s.handleStartUpload))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/uploads/finish", s.private(s.handleFinishUpload))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/uploads/abort", s.private(s.handleAbortUpload))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/folder", s.private(s.handleFolder))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/move", s.private(s.handleMove))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/delete", s.private(s.handleDelete))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/visibility", s.private(s.handleVisibility))
+	s.mux.HandleFunc("GET "+routePrefix+"/api/settings", s.private(s.handleGetSettings))
+	s.mux.HandleFunc("PUT "+routePrefix+"/api/settings", s.private(s.handlePutSettings))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/share", s.private(s.handleShare))
+	return s, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; "+
-		"img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src 'self' https:; "+
-		"connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	h.Set("Content-Security-Policy", s.csp)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-cache")
@@ -213,44 +213,112 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
 
 // MARK: - Changes
 
-// handleUpload stores a file. The browser picks its visibility from the
-// settings; a request that doesn't say is stored privately.
-func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	key := q.Get("key")
-	if !validKey(key) || strings.HasSuffix(key, "/") {
-		httpError(w, http.StatusBadRequest, "invalid file name")
+// handleStartUpload checks a new file's name and returns signed URLs that let the
+// browser send it straight to R2. File contents never pass through this server,
+// which matters on hosts that cap request size (Vercel allows 4.5 MB).
+func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key, ContentType, Visibility string
+		Size                         int64
+	}
+	if !readJSON(w, r, &body) {
 		return
 	}
-	if r.ContentLength < 0 {
-		httpError(w, http.StatusLengthRequired, "Content-Length required")
+	if !validKey(body.Key) || strings.HasSuffix(body.Key, "/") || body.Size < 0 {
+		httpError(w, http.StatusBadRequest, "invalid file name")
 		return
 	}
 	if _, err := s.index.Snapshot(r.Context(), time.Hour); err != nil {
 		httpErrorFrom(w, err)
 		return
 	}
-	if s.index.Exists(key) {
+	if s.index.Exists(body.Key) {
 		httpError(w, http.StatusConflict, "a file with that name already exists")
 		return
 	}
-	private := q.Get("visibility") != "public"
-	contentType := r.Header.Get("Content-Type")
+	contentType := body.ContentType
 	if contentType == "" || contentType == "application/octet-stream" {
-		if t := mime.TypeByExtension(strings.ToLower(path.Ext(key))); t != "" {
-			contentType = t
-		}
+		contentType = mime.TypeByExtension(strings.ToLower(path.Ext(body.Key)))
 	}
-	storage := toStorage(key, private)
-	if err := s.r2.Put(r.Context(), storage, contentType, r.Body, r.ContentLength); err != nil {
-		log.Printf("upload %s: %v", storage, err)
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	// A request that doesn't say is stored privately.
+	private := body.Visibility != "public"
+	storage := toStorage(body.Key, private)
+	now := time.Now()
+	if body.Size <= singleUploadMax {
+		writeJSON(w, map[string]any{"private": private, "contentType": contentType,
+			"url": s.r2.Presign(http.MethodPut, storage, uploadLinkLife, nil, now)})
+		return
+	}
+	partSize := max(int64(minPartSize), (body.Size+maxParts-1)/maxParts)
+	partSize = (partSize + 1<<20 - 1) &^ (1<<20 - 1)
+	uploadID, err := s.r2.CreateMultipart(r.Context(), storage, contentType)
+	if err != nil {
 		httpErrorFrom(w, err)
 		return
 	}
-	obj := Object{Key: storage, Size: r.ContentLength, Modified: time.Now().UnixMilli()}
+	urls := make([]string, (body.Size+partSize-1)/partSize)
+	for i := range urls {
+		q := url.Values{"partNumber": {strconv.Itoa(i + 1)}, "uploadId": {uploadID}}
+		urls[i] = s.r2.Presign(http.MethodPut, storage, uploadLinkLife, q, now)
+	}
+	writeJSON(w, map[string]any{"private": private, "contentType": contentType,
+		"uploadId": uploadID, "partSize": partSize, "urls": urls})
+}
+
+func (s *Server) handleFinishUpload(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key      string
+		Private  bool
+		UploadID string `json:"uploadId"`
+		Parts    []Part
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if !validKey(body.Key) || strings.HasSuffix(body.Key, "/") {
+		httpError(w, http.StatusBadRequest, "invalid file name")
+		return
+	}
+	storage := toStorage(body.Key, body.Private)
+	if body.UploadID != "" {
+		if err := s.r2.CompleteMultipart(r.Context(), storage, body.UploadID, body.Parts); err != nil {
+			httpErrorFrom(w, err)
+			return
+		}
+	}
+	obj, err := s.r2.Head(r.Context(), storage)
+	if err != nil {
+		httpErrorFrom(w, err)
+		return
+	}
 	s.index.Put(obj)
-	obj.Key, obj.Private = key, private
+	obj.Key, obj.Private = body.Key, body.Private
 	writeJSON(w, obj)
+}
+
+// handleAbortUpload discards the parts of a cancelled upload, which R2 would
+// otherwise keep (and bill for).
+func (s *Server) handleAbortUpload(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key      string
+		Private  bool
+		UploadID string `json:"uploadId"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if !validKey(body.Key) || body.UploadID == "" {
+		httpError(w, http.StatusBadRequest, "invalid upload")
+		return
+	}
+	if err := s.r2.AbortMultipart(r.Context(), toStorage(body.Key, body.Private), body.UploadID); err != nil {
+		httpErrorFrom(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleFolder(w http.ResponseWriter, r *http.Request) {
@@ -476,97 +544,6 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleZipTicket prepares a zip download of files and folders. The browser then
-// navigates to the returned URL, which streams the archive.
-func (s *Server) handleZipTicket(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Keys []string
-		Name string
-	}
-	if !readJSON(w, r, &body) {
-		return
-	}
-	if _, err := s.index.Snapshot(r.Context(), indexMaxAge); err != nil {
-		httpErrorFrom(w, err)
-		return
-	}
-	var entries []zipEntry
-	used := map[string]bool{}
-	for _, sel := range body.Keys {
-		if !validKey(sel) {
-			continue
-		}
-		base := path.Dir(strings.TrimSuffix(sel, "/")) + "/" // entries are named relative to the selection's parent
-		if base == "./" {
-			base = ""
-		}
-		for _, e := range s.index.Expand([]string{sel}) {
-			rel := strings.TrimPrefix(e.Logical, base)
-			name := rel
-			for i := 2; used[name]; i++ {
-				ext := path.Ext(rel)
-				name = strings.TrimSuffix(rel, ext) + " (" + itoa(i) + ")" + ext
-			}
-			used[name] = true
-			entries = append(entries, zipEntry{e.Object.Key, name, e.Object.Modified})
-		}
-	}
-	if len(entries) == 0 {
-		httpError(w, http.StatusBadRequest, "nothing to download")
-		return
-	}
-	name := strings.TrimSpace(body.Name)
-	if name == "" || strings.ContainsAny(name, "/\\") {
-		name = "Loft"
-	}
-	ticket := randomID()
-	s.zipMu.Lock()
-	for id, t := range s.zips {
-		if time.Now().After(t.expires) {
-			delete(s.zips, id)
-		}
-	}
-	s.zips[ticket] = zipTicket{filename: name + ".zip", entries: entries, expires: time.Now().Add(5 * time.Minute)}
-	s.zipMu.Unlock()
-	writeJSON(w, map[string]string{"url": "/api/zip/" + ticket + "/" + url.PathEscape(name+".zip")})
-}
-
-func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
-	s.zipMu.Lock()
-	t, ok := s.zips[r.PathValue("ticket")]
-	s.zipMu.Unlock()
-	if !ok || time.Now().After(t.expires) {
-		httpError(w, http.StatusNotFound, "this download link has expired")
-		return
-	}
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", disposition("attachment", t.filename))
-	zw := zip.NewWriter(w)
-	for _, e := range t.entries {
-		header := &zip.FileHeader{Name: e.name, Method: zip.Store, Modified: time.UnixMilli(e.modified)}
-		if strings.HasSuffix(e.key, "/") {
-			if _, err := zw.CreateHeader(header); err != nil {
-				return
-			}
-			continue
-		}
-		resp, err := s.r2.Get(r.Context(), e.key, "")
-		if err != nil {
-			log.Printf("zip %s: %v", e.key, err)
-			return // the browser reports the download as failed
-		}
-		fw, err := zw.CreateHeader(header)
-		if err == nil {
-			_, err = io.Copy(fw, resp.Body)
-		}
-		resp.Body.Close()
-		if err != nil {
-			return
-		}
-	}
-	zw.Close()
-}
-
 // MARK: - Helpers
 
 // validKey rejects keys that would be awkward or dangerous as paths: empty
@@ -682,12 +659,6 @@ func httpErrorFrom(w http.ResponseWriter, err error) {
 	default:
 		httpError(w, http.StatusInternalServerError, err.Error())
 	}
-}
-
-func randomID() string {
-	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

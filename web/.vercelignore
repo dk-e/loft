@@ -1,0 +1,6 @@
+.git
+loft-web
+Dockerfile
+.dockerignore
+.env*
+.vercel

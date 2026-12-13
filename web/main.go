@@ -7,24 +7,25 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/dk-e/loft/web/drive"
 )
 
 func main() {
 	addr := flag.String("addr", "", "address to listen on (default 127.0.0.1:8080, or :$PORT)")
 	flag.Parse()
 
-	cfg, err := loadConfig()
+	cfg, err := drive.LoadConfig()
 	if *addr != "" {
 		cfg.Addr = *addr
-		if err == nil && cfg.Password == "" && !isLoopback(cfg.Addr) {
-			err = fmt.Errorf("LOFT_PASSWORD is required when listening on %s", cfg.Addr)
-		}
 	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "loft-web:", err)
-		os.Exit(1)
+	if err == nil && cfg.Password == "" && !drive.IsLoopback(cfg.Addr) {
+		err = fmt.Errorf("LOFT_PASSWORD is required when listening on %s (only localhost is allowed without a password)", cfg.Addr)
 	}
-	r2, err := NewR2(cfg.Endpoint, cfg.Bucket, cfg.AccessKey, cfg.SecretKey)
+	var handler http.Handler
+	if err == nil {
+		handler, err = drive.New(cfg)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loft-web:", err)
 		os.Exit(1)
@@ -32,10 +33,9 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           NewServer(cfg, r2),
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		// No read or write timeout: uploads and zip downloads can take as long as they take.
 	}
 	auth := "no password (localhost only)"
 	if cfg.Password != "" {
