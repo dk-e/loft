@@ -25,10 +25,11 @@ import (
 var staticFiles embed.FS
 
 type Server struct {
-	cfg   Config
-	r2    *R2
-	index *Index
-	auth  *Auth
+	cfg      Config
+	r2       *R2
+	index    *Index
+	auth     *Auth
+	settings *SettingsStore
 
 	zipMu   sync.Mutex
 	zips    map[string]zipTicket
@@ -58,7 +59,8 @@ const (
 
 func NewServer(cfg Config, r2 *R2) *Server {
 	s := &Server{cfg: cfg, r2: r2, index: NewIndex(r2), auth: NewAuth(cfg.Password, cfg.SecretKey),
-		zips: map[string]zipTicket{}, mux: http.NewServeMux(), started: time.Now()}
+		settings: &SettingsStore{r2: r2},
+		zips:     map[string]zipTicket{}, mux: http.NewServeMux(), started: time.Now()}
 
 	static, _ := fs.Sub(staticFiles, "static")
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
@@ -77,6 +79,8 @@ func NewServer(cfg Config, r2 *R2) *Server {
 	s.mux.HandleFunc("POST /api/move", s.private(s.handleMove))
 	s.mux.HandleFunc("POST /api/delete", s.private(s.handleDelete))
 	s.mux.HandleFunc("POST /api/visibility", s.private(s.handleVisibility))
+	s.mux.HandleFunc("GET /api/settings", s.private(s.handleGetSettings))
+	s.mux.HandleFunc("PUT /api/settings", s.private(s.handlePutSettings))
 	s.mux.HandleFunc("POST /api/share", s.private(s.handleShare))
 	s.mux.HandleFunc("POST /api/zip", s.private(s.handleZipTicket))
 	s.mux.HandleFunc("GET /api/zip/{ticket}/{name}", s.private(s.handleZip))
@@ -209,8 +213,8 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
 
 // MARK: - Changes
 
-// handleUpload stores a file. Images and videos are public unless
-// visibility=private is given; everything else is private unless visibility=public.
+// handleUpload stores a file. The browser picks its visibility from the
+// settings; a request that doesn't say is stored privately.
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	key := q.Get("key")
@@ -230,13 +234,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusConflict, "a file with that name already exists")
 		return
 	}
-	private := !isMedia(key)
-	switch q.Get("visibility") {
-	case "private":
-		private = true
-	case "public":
-		private = false
-	}
+	private := q.Get("visibility") != "public"
 	contentType := r.Header.Get("Content-Type")
 	if contentType == "" || contentType == "application/octet-stream" {
 		if t := mime.TypeByExtension(strings.ToLower(path.Ext(key))); t != "" {
@@ -577,8 +575,8 @@ func validKey(key string) bool {
 	if key == "" || len(key) > 1024 || strings.HasPrefix(key, "/") {
 		return false
 	}
-	if strings.HasPrefix(key+"/", privatePrefix) {
-		return false // reserved for private files
+	if strings.HasPrefix(key+"/", privatePrefix) || strings.HasPrefix(key+"/", driveDataDir) {
+		return false // reserved for private files and the drive's own data
 	}
 	segments := strings.Split(strings.TrimSuffix(key, "/"), "/")
 	for _, seg := range segments {
@@ -605,14 +603,8 @@ func previewType(name string) string {
 	return ""
 }
 
-// isMedia reports whether a file is an image or a video, which uploads make public by default.
-func isMedia(name string) bool {
-	t := mime.TypeByExtension(strings.ToLower(path.Ext(name)))
-	return strings.HasPrefix(t, "image/") || strings.HasPrefix(t, "video/")
-}
-
 // Minimal containers have almost no system MIME table, so register the common
-// media types here. Visibility and previews depend on them.
+// media types here. Previews and stored content types depend on them.
 func init() {
 	for ext, t := range map[string]string{
 		".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jfif": "image/jpeg", ".gif": "image/gif",

@@ -80,8 +80,8 @@ func (ix *Index) Snapshot(ctx context.Context, maxAge time.Duration) ([]Object, 
 	out := make([]Object, 0, len(ix.objects))
 	for _, o := range ix.objects {
 		logical, private := toLogical(o.Key)
-		if logical == "" {
-			continue // the private area's own folder marker
+		if logical == "" || private && strings.HasPrefix(logical, driveDataDir) {
+			continue // the private area's folder marker, and the drive's own data
 		}
 		o.Key, o.Private = logical, private
 		out = append(out, o)

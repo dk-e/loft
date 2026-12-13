@@ -137,6 +137,19 @@ const SECTIONS = {
 };
 const inSection = (sec, f) => sec.test ? sec.test(f) : sec.kinds.includes(f.kind);
 
+// Upload visibility is set per sidebar type, with everything else under "other".
+const UPLOAD_CATEGORIES = [
+  { id: "images", label: "Images", icon: "image", cls: "k-image" },
+  { id: "videos", label: "Videos", icon: "video", cls: "k-video" },
+  { id: "audio", label: "Audio", icon: "music", cls: "k-audio" },
+  { id: "documents", label: "Documents", icon: "file-text", cls: "k-doc" },
+  { id: "archives", label: "Archives", icon: "archive", cls: "k-archive" },
+  { id: "other", label: "Everything else", icon: "file", cls: "k-other" },
+];
+const uploadCategory = (kind) => UPLOAD_CATEGORIES.find((c) => SECTIONS[c.id]?.kinds?.includes(kind))?.id || "other";
+// Without settings (they failed to load), uploads stay private.
+const privateByDefault = (name) => S.settings?.privateByDefault[uploadCategory(kindOf(extOf(name)))] ?? true;
+
 const extOf = (name) => { const d = name.lastIndexOf("."); return d > 0 ? name.slice(d + 1).toLowerCase() : ""; };
 const kindOf = (ext) => EXT[ext] || "other";
 
@@ -159,6 +172,7 @@ const S = {
   foldersIn: new Map(), // folder key -> child folders
   loaded: false,
   loadedAt: 0,
+  settings: null,
   route: { section: "files", path: "" },
   query: "",
   layout: store.get("layout", "grid"),
@@ -479,7 +493,8 @@ function emptyState() {
   if (S.route.section === "private") {
     return h("div", { class: "empty" }, h("div", { class: "empty-art" }, icon("lock")),
       h("h2", { text: "No private files" }),
-      h("p", { text: "Files you upload that aren't images or videos are private. Only you can open them, through this drive." }));
+      h("p", { text: "Only you can open private files, through this drive. Choose which kinds of upload are private in Settings." }),
+      h("button", { class: "btn", onclick: settingsDialog }, icon("sliders"), "Settings"));
   }
   return h("div", { class: "empty" }, h("div", { class: "empty-art" }, icon(mode === "recent" ? "clock" : KIND[sec.kinds[0]].icon)),
     h("h2", { text: mode === "recent" ? "Nothing yet" : "No " + sec.title.toLowerCase() }),
@@ -1050,6 +1065,46 @@ async function downloadItems(items) {
   } catch (err) { toast(err.message, { error: true }); }
 }
 
+// MARK: - Settings
+
+async function settingsDialog() {
+  let settings;
+  try {
+    settings = S.settings = await api("/api/settings");
+  } catch (err) {
+    return toast(err.message, { error: true });
+  }
+  const chosen = { ...settings.privateByDefault };
+  const rows = UPLOAD_CATEGORIES.map((c) => {
+    const toggle = h("div", { class: "segmented text", role: "radiogroup", "aria-label": c.label });
+    const draw = () => toggle.replaceChildren(...[["Public", false], ["Private", true]].map(([label, value]) =>
+      h("button", { type: "button", role: "radio", "aria-checked": String(chosen[c.id] === value), class: chosen[c.id] === value ? "on" : "",
+        onclick: () => { chosen[c.id] = value; draw(); } }, value ? icon("lock") : icon("link"), label)));
+    draw();
+    return h("div", { class: "setting-row" }, icon(c.icon, c.cls), h("span", { text: c.label }), toggle);
+  });
+  const error = h("p", { class: "field-error" });
+  openDialog({
+    title: "Settings",
+    wide: true,
+    body: [
+      h("div", { class: "share-label" }, icon("upload"), "Visibility of new uploads"),
+      h("p", { text: "Public files can be opened by anyone with their link. Private files only open through this drive. Use Make public or Make private to change files already uploaded." }),
+      h("div", { class: "settings-list" }, rows),
+      error,
+    ],
+    actions: [{ label: "Cancel" }, {
+      label: "Save", kind: "primary",
+      run: async () => {
+        try {
+          S.settings = await api("/api/settings", { method: "PUT", body: { privateByDefault: chosen } });
+          toast("Settings saved");
+        } catch (err) { error.textContent = err.message; return false; }
+      },
+    }],
+  });
+}
+
 // MARK: - Toasts
 
 function toast(message, { error = false } = {}) {
@@ -1197,7 +1252,8 @@ function enqueue(entries, prefix) {
   for (const { file, path } of entries) {
     const key = uniqueKey(prefix + path, taken);
     taken.add(key);
-    U.items.push({ id: ++U.seq, file, key, name: key.slice(key.lastIndexOf("/") + 1), loaded: 0, status: "queued" });
+    const name = key.slice(key.lastIndexOf("/") + 1);
+    U.items.push({ id: ++U.seq, file, key, name, private: privateByDefault(name), loaded: 0, status: "queued" });
   }
   $("#uploads").hidden = false;
   $("#uploads").classList.remove("collapsed");
@@ -1220,7 +1276,7 @@ function startUpload(u) {
   u.loaded = 0;
   const xhr = new XMLHttpRequest();
   u.xhr = xhr;
-  xhr.open("PUT", "/api/upload?key=" + encodeURIComponent(u.key));
+  xhr.open("PUT", "/api/upload?key=" + encodeURIComponent(u.key) + "&visibility=" + (u.private ? "private" : "public"));
   xhr.setRequestHeader("X-Loft", "1");
   xhr.setRequestHeader("Content-Type", u.file.type || "application/octet-stream");
   xhr.upload.onprogress = (e) => { u.loaded = e.loaded; drawUploads(); };
@@ -1470,6 +1526,7 @@ function setupEvents() {
   });
   $("#refresh-button").addEventListener("click", () => load({ fresh: true }));
   $("#theme-button").addEventListener("click", toggleTheme);
+  $("#settings-button").addEventListener("click", settingsDialog);
   $("#logout-button").addEventListener("click", async () => {
     await api("/api/logout", { method: "POST" }).catch(() => {});
     showLogin();
@@ -1679,6 +1736,7 @@ function setupLogin() {
 
 async function start() {
   $("#app").hidden = false;
+  api("/api/settings").then((settings) => (S.settings = settings)).catch(() => {});
   $("#logout-button").hidden = !S.authRequired;
   S.route = parseRoute();
   render();
