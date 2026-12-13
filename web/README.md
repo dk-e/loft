@@ -19,7 +19,17 @@ To build a binary instead: `go build -o loft-web .`, then run `./loft-web`.
 
 ## Deploy it
 
-Anywhere that runs a container or a Go binary works: Railway, Fly.io, Render, a VPS or a home server. Build from `web/Dockerfile` and set:
+It runs on [Vercel](https://vercel.com) as a Go server, with no extra config. This setup lives at <https://drive.dann.my>, and `files.dann.my/` redirects there.
+
+```sh
+cd web
+vercel link
+vercel env add LOFT_PASSWORD production   # and each variable below
+vercel deploy --prod
+vercel domains add drive.example.com <project>
+```
+
+Point the domain at Vercel with the DNS record `vercel domains inspect` shows (an `A` record to `76.76.21.21`, DNS only). `web/Dockerfile` also builds an image, if you'd rather host it elsewhere.
 
 | Variable | Value |
 | --- | --- |
@@ -32,7 +42,29 @@ Anywhere that runs a container or a Go binary works: Railway, Fly.io, Render, a 
 | `PORT` / `LOFT_ADDR` | Optional. Where to listen. Platforms usually set `PORT`. |
 | `LOFT_R2_ENDPOINT` | Optional. Any other S3-compatible endpoint instead of R2. |
 
-Serve it over HTTPS. Most platforms do this for you. The session cookie lasts 30 days. Changing `LOFT_PASSWORD` signs everyone out.
+The session cookie lasts 30 days. Changing `LOFT_PASSWORD` signs everyone out.
+
+### Bucket CORS
+
+Browsers upload straight to R2 and build zips from R2, so the bucket needs a CORS rule for the drive's address (R2 → bucket → Settings → CORS policy):
+
+```json
+[{
+  "AllowedOrigins": ["https://drive.example.com", "http://localhost:8080", "http://127.0.0.1:8080"],
+  "AllowedMethods": ["GET", "PUT", "HEAD"],
+  "AllowedHeaders": ["content-type"],
+  "ExposeHeaders": ["ETag"],
+  "MaxAgeSeconds": 3600
+}]
+```
+
+### Opening the drive from the bucket's domain
+
+To make the root of your public domain open the drive, add a redirect rule (Rules → Redirect Rules on the zone). Every other path still serves files.
+
+```
+(http.host eq "files.example.com" and http.request.uri.path eq "/")  →  302 https://drive.example.com/
+```
 
 ## What it does
 
@@ -51,7 +83,8 @@ Keyboard: `/` search, arrows to move, `Space` preview, `Enter` open, `F2` rename
 ## How it works
 
 - The server lists the bucket into memory and sends the listing to the browser, which does folders, search and sorting itself. A copy is reused for 20 seconds. Files the menu bar app uploads show up on the next refresh, or when you come back to the tab.
-- Viewing and downloading redirect the browser to short-lived signed R2 URLs, so file contents don't pass through the server. Uploads, zip downloads and text previews do pass through it.
+- File contents never pass through the server, which matters on Vercel since it caps request bodies at 4.5 MB. Viewing and downloading redirect to short-lived signed R2 URLs. Uploads go from the browser straight to R2 with signed upload URLs, in parts for files over 100 MB. Zips are built in the browser.
+- The drive's own pages and API live under `/_loft/`.
 - R2 has no folders, only keys. A folder is a key prefix, and an empty folder is a zero-byte `name/` object. When you delete or move the last thing out of a folder, the folder is kept.
 - Moving or renaming copies each object to its new key, then deletes the original.
 

@@ -1,8 +1,7 @@
-package main
+package drive
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -23,7 +22,7 @@ type Config struct {
 
 // loadConfig reads LOFT_* environment variables. Anything missing is taken from the
 // Loft menu bar app's settings on this Mac, so running it locally needs no setup.
-func loadConfig() (Config, error) {
+func LoadConfig() (Config, error) {
 	c := Config{
 		AccountID: os.Getenv("LOFT_R2_ACCOUNT_ID"),
 		AccessKey: os.Getenv("LOFT_R2_ACCESS_KEY_ID"),
@@ -74,14 +73,10 @@ func loadConfig() (Config, error) {
 	if len(missing) > 0 {
 		return c, fmt.Errorf("missing settings: %s", strings.Join(missing, ", "))
 	}
-	if c.Password == "" && !isLoopback(c.Addr) {
-		return c, errors.New("LOFT_PASSWORD is required when listening on " + c.Addr +
-			" (only localhost is allowed without a password)")
-	}
 	return c, nil
 }
 
-func isLoopback(addr string) bool {
+func IsLoopback(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return false
