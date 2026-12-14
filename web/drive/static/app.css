@@ -446,6 +446,7 @@ a.crumb.drop-hover { background: var(--accent-soft); color: var(--accent-text); 
   padding: 4px 22px 48px;
   outline: none;
   position: relative;
+  overflow-anchor: none; /* lists pad for the rows they leave out */
 }
 
 /* MARK: Items */
@@ -510,14 +511,14 @@ a.crumb.drop-hover { background: var(--accent-soft); color: var(--accent-text); 
   overflow: hidden;
   display: grid; place-items: center;
 }
-.thumb img, .thumb video {
+.thumb img {
   width: 100%; height: 100%;
   object-fit: cover;
   display: block;
   opacity: 0;
   transition: opacity .2s;
 }
-.thumb img.loaded, .thumb video.loaded { opacity: 1; }
+.thumb img.loaded { opacity: 1; }
 .thumb .big-icon { width: 54px; height: 54px; stroke-width: 1.2; opacity: .9; }
 .thumb .ext {
   position: absolute; bottom: 8px; left: 8px;
@@ -535,7 +536,6 @@ a.crumb.drop-hover { background: var(--accent-soft); color: var(--accent-text); 
   background: rgba(0, 0, 0, .5);
   display: grid; place-items: center;
   color: #fff;
-  backdrop-filter: blur(4px);
 }
 .thumb .play::after {
   content: "";
@@ -599,8 +599,6 @@ a.crumb.drop-hover { background: var(--accent-soft); color: var(--accent-text); 
 .row .cell { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .row .cell a:hover { color: var(--accent-text); text-decoration: underline; }
 .list-head .r, .row .r { text-align: right; justify-self: end; }
-
-.more-sentinel { height: 1px; }
 
 /* Empty states */
 .empty {

@@ -1,0 +1,6 @@
+/*
+!/web
+/web/loft-web
+/web/Dockerfile
+/web/.dockerignore
+/web/.env*

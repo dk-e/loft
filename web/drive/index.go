@@ -28,6 +28,14 @@ func toStorage(logical string, private bool) string {
 	return logical
 }
 
+// R2 lists 1,000 keys at a time, each page needing the last one's, so a big bucket
+// is listed as several ranges at once. Loft names files randomly, which spreads
+// them evenly over these. The drive's own data (thumbnails, mostly) is left out.
+var listRanges = []KeyRange{
+	{"", "8"}, {"8", "G"}, {"G", "O"}, {"O", "W"}, {"W", privatePrefix + driveDataDir},
+	{privatePrefix + driveDataDir + "\U0010FFFF", "h"}, {"h", "p"}, {"p", "x"}, {"x", ""},
+}
+
 // Entry is one stored object seen through the drive.
 type Entry struct {
 	Logical string
@@ -47,33 +55,49 @@ type Index struct {
 	mu       sync.RWMutex
 	objects  map[string]Object // by storage key
 	loadedAt time.Time
+	changes  int
 }
 
 func NewIndex(r2 *R2) *Index {
 	return &Index{r2: r2, objects: map[string]Object{}}
 }
 
+// Refresh lists the bucket if the copy is older than maxAge.
+func (ix *Index) Refresh(ctx context.Context, maxAge time.Duration) error {
+	if ix.age() <= maxAge {
+		return nil
+	}
+	ix.refresh.Lock()
+	defer ix.refresh.Unlock()
+	// Another request may have refreshed while this one waited.
+	if ix.age() <= maxAge {
+		return nil
+	}
+	ix.mu.RLock()
+	before := ix.changes
+	ix.mu.RUnlock()
+	list, err := ix.r2.List(ctx, listRanges)
+	if err != nil {
+		return err
+	}
+	m := make(map[string]Object, len(list))
+	for _, o := range list {
+		m[o.Key] = o
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.objects, ix.loadedAt = m, time.Now()
+	if ix.changes != before {
+		ix.loadedAt = time.Time{} // the listing may predate a change, so don't reuse it
+	}
+	return nil
+}
+
 // Snapshot returns every object under its logical key, with P set for private
 // ones, listing the bucket first if the copy is older than maxAge.
 func (ix *Index) Snapshot(ctx context.Context, maxAge time.Duration) ([]Object, error) {
-	if ix.age() > maxAge {
-		ix.refresh.Lock()
-		// Another request may have refreshed while this one waited.
-		if ix.age() > maxAge {
-			list, err := ix.r2.List(ctx)
-			if err != nil {
-				ix.refresh.Unlock()
-				return nil, err
-			}
-			m := make(map[string]Object, len(list))
-			for _, o := range list {
-				m[o.Key] = o
-			}
-			ix.mu.Lock()
-			ix.objects, ix.loadedAt = m, time.Now()
-			ix.mu.Unlock()
-		}
-		ix.refresh.Unlock()
+	if err := ix.Refresh(ctx, maxAge); err != nil {
+		return nil, err
 	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -117,12 +141,14 @@ func (ix *Index) Exists(logical string) bool { return len(ix.Find(logical)) > 0 
 func (ix *Index) Put(o Object) {
 	ix.mu.Lock()
 	ix.objects[o.Key] = o
+	ix.changes++
 	ix.mu.Unlock()
 }
 
 func (ix *Index) Remove(storageKey string) {
 	ix.mu.Lock()
 	delete(ix.objects, storageKey)
+	ix.changes++
 	ix.mu.Unlock()
 }
 

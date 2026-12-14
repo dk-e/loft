@@ -2,11 +2,9 @@ package drive
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"log"
 	"mime"
 	"net/http"
@@ -17,9 +15,6 @@ import (
 	"sync"
 	"time"
 )
-
-//go:embed static
-var staticFiles embed.FS
 
 type Server struct {
 	cfg      Config
@@ -36,7 +31,7 @@ const (
 	indexMaxAge   = 20 * time.Second
 	textLimit     = 512 << 10
 	maxJSONBody   = 4 << 20
-	workerCount   = 8
+	workerCount   = 32
 	maxShareTime  = 7 * 24 * time.Hour // the longest a presigned URL can live
 	linkSignEvery = time.Hour          // raw links are re-signed hourly so browsers can cache them
 
@@ -64,17 +59,20 @@ func New(cfg Config) (*Server, error) {
 		"img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src 'self' https:; " +
 		"connect-src 'self' " + r2.endpoint.String() + "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
-	static, _ := fs.Sub(staticFiles, "static")
-	s.mux.Handle("GET "+routePrefix+"/static/", http.StripPrefix(routePrefix+"/static/", http.FileServerFS(static)))
-	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, static, "index.html")
-	})
+	static, err := newStaticSite(r2.endpoint.String())
+	if err != nil {
+		return nil, err
+	}
+	s.mux.HandleFunc("GET /{$}", static.servePage)
+	s.mux.HandleFunc("GET "+routePrefix+"/static/{version}/{file}", static.serveFile)
 
 	s.mux.HandleFunc("GET "+routePrefix+"/api/session", s.handleSession)
 	s.mux.HandleFunc("POST "+routePrefix+"/api/login", s.handleLogin)
 	s.mux.HandleFunc("POST "+routePrefix+"/api/logout", s.handleLogout)
 	s.mux.HandleFunc("GET "+routePrefix+"/api/objects", s.private(s.handleObjects))
 	s.mux.HandleFunc("GET "+routePrefix+"/api/raw", s.private(s.handleRaw))
+	s.mux.HandleFunc("GET "+routePrefix+"/api/thumb", s.private(s.handleThumb))
+	s.mux.HandleFunc("POST "+routePrefix+"/api/thumb", s.private(s.handlePutThumb))
 	s.mux.HandleFunc("GET "+routePrefix+"/api/text", s.private(s.handleText))
 	s.mux.HandleFunc("POST "+routePrefix+"/api/uploads", s.private(s.handleStartUpload))
 	s.mux.HandleFunc("POST "+routePrefix+"/api/uploads/finish", s.private(s.handleFinishUpload))
@@ -149,17 +147,26 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 // MARK: - Browsing
 
+// handleObjects always lists the bucket: several copies of the server can be
+// running, and another one may have made the latest change. The browser shows its
+// own copy meanwhile, and sends that copy's version so it isn't sent again.
 func (s *Server) handleObjects(w http.ResponseWriter, r *http.Request) {
-	maxAge := indexMaxAge
-	if r.URL.Query().Get("fresh") == "1" {
-		maxAge = 0
-	}
-	objects, err := s.index.Snapshot(r.Context(), maxAge)
+	objects, err := s.index.Snapshot(r.Context(), 0)
 	if err != nil {
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"objects": objects})
+	data, err := json.Marshal(objects)
+	if err != nil {
+		httpErrorFrom(w, err)
+		return
+	}
+	version := sha256Hex(data)[:16]
+	if r.URL.Query().Get("v") == version {
+		writeJSON(w, map[string]any{"version": version, "unchanged": true})
+		return
+	}
+	writeJSON(w, map[string]any{"version": version, "objects": json.RawMessage(data)})
 }
 
 // handleRaw redirects to a short-lived signed R2 URL, so file bytes never pass
@@ -228,7 +235,7 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid file name")
 		return
 	}
-	if _, err := s.index.Snapshot(r.Context(), time.Hour); err != nil {
+	if err := s.index.Refresh(r.Context(), time.Hour); err != nil {
 		httpErrorFrom(w, err)
 		return
 	}
@@ -378,7 +385,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if _, err := s.index.Snapshot(r.Context(), indexMaxAge); err != nil {
+	if err := s.index.Refresh(r.Context(), indexMaxAge); err != nil {
 		httpErrorFrom(w, err)
 		return
 	}
@@ -436,7 +443,7 @@ func (s *Server) handleVisibility(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err := s.index.Snapshot(r.Context(), indexMaxAge); err != nil {
+	if err := s.index.Refresh(r.Context(), indexMaxAge); err != nil {
 		httpErrorFrom(w, err)
 		return
 	}
@@ -466,7 +473,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err := s.index.Snapshot(r.Context(), indexMaxAge); err != nil {
+	if err := s.index.Refresh(r.Context(), indexMaxAge); err != nil {
 		httpErrorFrom(w, err)
 		return
 	}
@@ -477,6 +484,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		s.index.Remove(key)
+		s.deleteThumb(r.Context(), entries[i].Object)
 		return nil
 	})
 	s.keepParents(r.Context(), body.Keys)

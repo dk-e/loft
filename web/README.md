@@ -19,15 +19,18 @@ To build a binary instead: `go build -o loft-web .`, then run `./loft-web`.
 
 ## Deploy it
 
-It runs on [Vercel](https://vercel.com) as a Go server, with no extra config. This setup lives at <https://drive.dann.my>, and `files.dann.my/` redirects there.
+It runs on [Vercel](https://vercel.com) as a Go server. This setup lives at <https://drive.dann.my>, and `files.dann.my/` redirects there. Pushes to GitHub deploy it too.
+
+In the Vercel project, set Root Directory to `web` and add `GOFLAGS=-buildvcs=false` (Go can't read the git checkout Vercel builds from). Then run these from the repo root, not `web/`:
 
 ```sh
-cd web
 vercel link
 vercel env add LOFT_PASSWORD production   # and each variable below
 vercel deploy --prod
 vercel domains add drive.example.com <project>
 ```
+
+`vercel.json` runs the server in London (`lhr1`). Change it to the [region](https://vercel.com/docs/regions) nearest your bucket: every listing and change is a few round trips between the two.
 
 Point the domain at Vercel with the DNS record `vercel domains inspect` shows (an `A` record to `76.76.21.21`, DNS only). `web/Dockerfile` also builds an image, if you'd rather host it elsewhere.
 
@@ -82,8 +85,10 @@ Keyboard: `/` search, arrows to move, `Space` preview, `Enter` open, `F2` rename
 
 ## How it works
 
-- The server lists the bucket into memory and sends the listing to the browser, which does folders, search and sorting itself. A copy is reused for 20 seconds. Files the menu bar app uploads show up on the next refresh, or when you come back to the tab.
-- File contents never pass through the server, which matters on Vercel since it caps request bodies at 4.5 MB. Viewing and downloading redirect to short-lived signed R2 URLs. Uploads go from the browser straight to R2 with signed upload URLs, in parts for files over 100 MB. Zips are built in the browser.
+- The server lists the bucket and sends the listing to the browser, which does folders, search and sorting itself. Files the menu bar app uploads show up on the next refresh, or when you come back to the tab.
+- The browser keeps a copy of the listing in `localStorage`, so the drive opens instantly and then catches up. Signing out removes it. Changes also show at once and are saved in the background; if saving fails, the real listing is loaded back.
+- Thumbnails are small WebP copies kept in the bucket under `_private/.loft/thumbs/`. The first browser to show an image or video without one makes it and uploads it. Images up to 64 KB are used as they are.
+- Apart from thumbnails and text previews, file contents never pass through the server, which matters on Vercel since it caps request bodies at 4.5 MB. Viewing and downloading redirect to short-lived signed R2 URLs. Uploads go from the browser straight to R2 with signed upload URLs, in parts for files over 100 MB. Zips are built in the browser.
 - The drive's own pages and API live under `/_loft/`.
 - R2 has no folders, only keys. A folder is a key prefix, and an empty folder is a zero-byte `name/` object. When you delete or move the last thing out of a folder, the folder is kept.
 - Moving or renaming copies each object to its new key, then deletes the original.
