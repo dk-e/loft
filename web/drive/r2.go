@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ type Object struct {
 	Size     int64  `json:"s"`
 	Modified int64  `json:"m"` // Unix milliseconds
 	Private  bool   `json:"p,omitempty"`
+	ETag     string `json:"-"`
 }
 
 type S3Error struct {
@@ -71,24 +73,46 @@ func NewR2(endpoint, bucket, accessKey, secretKey string) (*R2, error) {
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("invalid R2 endpoint %q", endpoint)
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 0
+	transport.MaxIdleConnsPerHost = 2 * workerCount // the default of 2 means a new TLS handshake for most requests
 	return &R2{
 		endpoint:  &url.URL{Scheme: u.Scheme, Host: u.Host},
 		bucket:    bucket,
 		accessKey: accessKey,
 		secretKey: secretKey,
 		region:    "auto",
-		client:    &http.Client{Timeout: 0}, // uploads and zips can run long; requests carry contexts
+		client:    &http.Client{Transport: transport}, // no timeout; requests carry contexts
 	}, nil
 }
 
 // MARK: - Operations
 
-// List returns every object in the bucket.
-func (c *R2) List(ctx context.Context) ([]Object, error) {
+// KeyRange covers the keys after After, up to and including UpTo. An empty UpTo
+// has no end.
+type KeyRange struct{ After, UpTo string }
+
+// List returns the objects in all of the given ranges, listing them in parallel.
+func (c *R2) List(ctx context.Context, ranges []KeyRange) ([]Object, error) {
+	lists := make([][]Object, len(ranges))
+	failed := parallel(len(ranges), func(i int) (err error) {
+		lists[i], err = c.listRange(ctx, ranges[i])
+		return err
+	})
+	for _, err := range failed {
+		return nil, err
+	}
+	return slices.Concat(lists...), nil
+}
+
+func (c *R2) listRange(ctx context.Context, r KeyRange) ([]Object, error) {
 	var out []Object
 	token := ""
 	for {
 		q := url.Values{"list-type": {"2"}, "max-keys": {"1000"}}
+		if r.After != "" {
+			q.Set("start-after", r.After)
+		}
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
@@ -101,6 +125,7 @@ func (c *R2) List(ctx context.Context) ([]Object, error) {
 				Key          string
 				Size         int64
 				LastModified time.Time
+				ETag         string
 			}
 			IsTruncated           bool
 			NextContinuationToken string
@@ -111,7 +136,10 @@ func (c *R2) List(ctx context.Context) ([]Object, error) {
 			return nil, fmt.Errorf("reading bucket listing: %w", err)
 		}
 		for _, o := range page.Contents {
-			out = append(out, Object{Key: o.Key, Size: o.Size, Modified: o.LastModified.UnixMilli()})
+			if r.UpTo != "" && o.Key > r.UpTo {
+				return out, nil
+			}
+			out = append(out, Object{Key: o.Key, Size: o.Size, Modified: o.LastModified.UnixMilli(), ETag: strings.Trim(o.ETag, `"`)})
 		}
 		if !page.IsTruncated || page.NextContinuationToken == "" {
 			return out, nil
@@ -148,7 +176,8 @@ func (c *R2) Head(ctx context.Context, key string) (Object, error) {
 	}
 	resp.Body.Close()
 	modified, _ := http.ParseTime(resp.Header.Get("Last-Modified"))
-	return Object{Key: key, Size: resp.ContentLength, Modified: modified.UnixMilli()}, nil
+	return Object{Key: key, Size: resp.ContentLength, Modified: modified.UnixMilli(),
+		ETag: strings.Trim(resp.Header.Get("ETag"), `"`)}, nil
 }
 
 type Part struct {

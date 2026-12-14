@@ -158,6 +158,7 @@ const kindOf = (ext) => EXT[ext] || "other";
 const store = {
   get(k, fallback) { try { return JSON.parse(localStorage.getItem("loft:" + k)) ?? fallback; } catch { return fallback; } },
   set(k, v) { try { localStorage.setItem("loft:" + k, JSON.stringify(v)); } catch {} },
+  remove(k) { try { localStorage.removeItem("loft:" + k); } catch {} },
 };
 
 const S = {
@@ -165,6 +166,10 @@ const S = {
   publicURL: "",
   authRequired: false,
   objects: [],
+  version: null, // of the server's listing; null once changed here
+  changes: 0, // bumped by every local change, so older listings can be told apart
+  saving: 0, // changes the server hasn't confirmed
+  stale: false,
   files: [],
   folders: new Map(), // key ("a/b/") -> folder
   items: new Map(), // key -> file or folder
@@ -210,7 +215,7 @@ function buildModel(objects) {
     const cut = o.k.lastIndexOf("/");
     const name = o.k.slice(cut + 1);
     const ext = extOf(name);
-    files.push({ type: "file", key: o.k, name, dir: o.k.slice(0, cut + 1), ext, kind: kindOf(ext), size: o.s, modified: o.m, private: !!o.p });
+    files.push({ type: "file", key: o.k, name, dir: o.k.slice(0, cut + 1), ext, kind: kindOf(ext), size: o.s, modified: o.m, private: !!o.p, thumb: o.t });
     for (let p = o.k.slice(0, cut + 1); p; p = folders.get(p).parent) {
       const f = ensure(p);
       f.size += o.s;
@@ -254,26 +259,129 @@ async function api(path, { method = "GET", body } = {}) {
 }
 
 let loading = null;
-async function load({ fresh = false, quiet = false } = {}) {
+async function load({ quiet = false } = {}) {
   if (loading) return loading;
   const btn = $("#refresh-button");
   btn.classList.add("on");
+  const before = S.changes;
   loading = (async () => {
     try {
-      const data = await api("/_loft/api/objects" + (fresh ? "?fresh=1" : ""));
-      buildModel(data.objects || []);
-      S.loaded = true;
+      const data = await api("/_loft/api/objects" + (S.version ? "?v=" + S.version : ""));
+      if (S.changes !== before || S.saving) {
+        S.stale = true; // listed before a change made here, which it would undo
+        return;
+      }
       S.loadedAt = Date.now();
+      if (data.unchanged) return;
+      S.version = data.version;
+      buildModel(data.objects);
+      S.loaded = true;
       render({ keepScroll: true });
+      saveCopy();
     } catch (err) {
       if (!quiet && err.message !== "Signed out") toast(err.message, { error: true });
       if (!S.loaded) renderError(err);
     } finally {
       btn.classList.remove("on");
       loading = null;
+      reloadIfStale();
     }
   })();
   return loading;
+}
+
+function reloadIfStale() {
+  if (!S.stale || S.saving || loading || $("#app").hidden) return;
+  S.stale = false;
+  load({ quiet: true });
+}
+
+// The listing is kept in this browser so the drive opens instantly, then catches
+// up with the bucket. Signing out removes it.
+const saveCopy = debounce(() => {
+  if (!S.loaded) return;
+  const { bucket, publicURL, authRequired, version, objects } = S;
+  store.set("drive", { bucket, publicURL, authRequired, version, objects });
+}, 300);
+
+function openCopy() {
+  const copy = store.get("drive", null);
+  if (!copy) return;
+  const { objects, ...rest } = copy;
+  Object.assign(S, rest, { loaded: true });
+  buildModel(objects);
+}
+
+function forget() {
+  store.remove("drive");
+  Object.assign(S, { loaded: false, version: null, stale: false });
+  S.changes++;
+  buildModel([]);
+  lists = [];
+  onScreen.clear();
+  content().replaceChildren();
+}
+
+function setObjects(objects) {
+  S.changes++;
+  S.version = null;
+  buildModel(objects);
+  render({ keepScroll: true });
+  saveCopy();
+}
+
+// Shows a change straight away and saves it in the background, in order. If
+// saving fails, the real listing is loaded back. Resolves to whether it worked.
+let saves = Promise.resolve();
+function change(objects, path, body) {
+  S.saving++;
+  setObjects(objects);
+  const save = saves.then(async () => {
+    try {
+      await api(path, { method: "POST", body });
+      return true;
+    } catch (err) {
+      S.stale = true;
+      if (err.message !== "Signed out") toast(err.message, { error: true });
+      return false;
+    } finally {
+      S.saving--;
+      S.loadedAt = Date.now();
+      reloadIfStale();
+    }
+  });
+  saves = save;
+  return save;
+}
+
+function covers(keys) {
+  const exact = new Set(keys), folders = keys.filter((k) => k.endsWith("/"));
+  return (key) => exact.has(key) || folders.some((f) => key.startsWith(f));
+}
+
+// Like the server, keeps a folder when the last thing in it goes.
+function keepParents(objects, removed) {
+  const parents = new Set(removed.map((k) => k.slice(0, k.replace(/\/$/, "").lastIndexOf("/") + 1)));
+  for (const p of parents) {
+    if (p && !objects.some((o) => o.k.startsWith(p))) objects.push({ k: p, s: 0, m: Date.now() });
+  }
+  return objects;
+}
+
+function removeItems(items) {
+  const keys = items.map((i) => i.key), gone = covers(keys);
+  return change(keepParents(S.objects.filter((o) => !gone(o.k)), keys), "/_loft/api/delete", { keys });
+}
+
+// A moved file keeps its old thumbnail address, which this browser already has.
+const keepThumb = (o) => thumbURL({ key: o.k, private: o.p, modified: o.m, thumb: o.t });
+
+function moveItems(moves) {
+  const objects = S.objects.map((o) => {
+    const m = moves.find(({ from }) => o.k === from || (from.endsWith("/") && o.k.startsWith(from)));
+    return m ? { ...o, k: m.to + o.k.slice(m.from.length), t: keepThumb(o) } : o;
+  });
+  return change(keepParents(objects, moves.map((m) => m.from)), "/_loft/api/move", { moves });
 }
 
 // MARK: - Routing
@@ -299,8 +407,8 @@ function onRoute() {
     $("#search").value = "";
   }
   $("#app").classList.remove("nav-open");
+  content().scrollTop = 0;
   render();
-  $("#content").scrollTop = 0;
 }
 
 function navigate(href) {
@@ -379,22 +487,22 @@ function render({ keepScroll = false } = {}) {
   $$("#view-toggle button").forEach((b) => b.classList.toggle("on", b.dataset.view === S.layout));
 
   const root = content();
-  chunkObservers.forEach((io) => io.disconnect());
-  chunkObservers = [];
+  lists = [];
   if (!S.loaded) {
     root.replaceChildren(h("div", { class: "skeleton-grid" }, Array.from({ length: 12 }, () => h("div", { class: "skeleton" }))));
   } else if (!S.visible.length) {
     root.replaceChildren(emptyState());
-  } else if (S.layout === "list") {
-    root.replaceChildren(listView());
   } else {
-    root.replaceChildren(gridView());
+    root.replaceChildren(S.layout === "list" ? listView() : gridView());
+    drawLists();
+  }
+  if (keepScroll) {
+    root.scrollTop = scroll;
+    drawLists();
   }
   paintSelection();
-  if (keepScroll) root.scrollTop = scroll;
   if (S.pendingSelect) {
-    const node = root.querySelector(`[data-key="${CSS.escape(S.pendingSelect)}"]`);
-    node?.scrollIntoView({ block: "center" });
+    scrollToKey(S.pendingSelect, "center");
     S.pendingSelect = null;
   }
 }
@@ -404,7 +512,7 @@ function renderError(err) {
     h("div", { class: "empty-art" }, icon("alert")),
     h("h2", { text: "Couldn't reach your bucket" }),
     h("p", { text: err.message }),
-    h("button", { class: "btn", onclick: () => load({ fresh: true }) }, icon("refresh"), "Try again")));
+    h("button", { class: "btn", onclick: () => load() }, icon("refresh"), "Try again")));
 }
 
 function renderSidebar() {
@@ -501,34 +609,223 @@ function emptyState() {
     h("p", { text: "Files you upload will show up here." }));
 }
 
-// Large listings render in chunks as you scroll.
-const CHUNK = 150;
-let chunkObservers = [];
-function appendChunked(container, items, make) {
-  let i = 0;
-  const sentinel = h("div", { class: "more-sentinel" });
-  const step = () => {
-    const frag = document.createDocumentFragment();
-    for (const end = Math.min(i + CHUNK, items.length); i < end; i++) frag.append(make(items[i]));
-    container.append(frag);
-    if (i < items.length) container.after(sentinel); else { sentinel.remove(); io.disconnect(); }
-    paintSelection();
-  };
-  const io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) step(); },
-    { root: content(), rootMargin: "800px" });
-  chunkObservers.push(io);
-  step();
-  if (i < items.length) io.observe(sentinel);
+// Only the rows near the screen exist. Each list pads itself for the rest, so the
+// scrollbar is right and a folder of thousands scrolls like a small one.
+const OVERSCAN = 600;
+let lists = [];
+
+function addList(container, items, make) {
+  lists.push({ container, items, make, nodes: new Map(), columns: 0, rowHeight: 0 });
 }
 
-const lazyMedia = new IntersectionObserver((entries) => {
-  for (const e of entries) {
-    if (!e.isIntersecting) continue;
-    const m = e.target;
-    m.src = m.dataset.src;
-    lazyMedia.unobserve(m);
+function measureList(list) {
+  const { container, items } = list;
+  if (!list.nodes.size) container.append(nodeFor(list, 0));
+  const style = getComputedStyle(container);
+  list.columns = style.display === "grid" ? style.gridTemplateColumns.split(" ").length : 1;
+  list.rowHeight = container.firstElementChild.getBoundingClientRect().height + (parseFloat(style.rowGap) || 0);
+  list.rows = Math.ceil(items.length / list.columns);
+}
+
+function nodeFor(list, i) {
+  let node = list.nodes.get(i);
+  if (!node) {
+    const item = list.items[i];
+    node = reusable(item, list.make);
+    list.nodes.set(i, node);
+    paintNode(node);
   }
-}, { rootMargin: "500px" });
+  return node;
+}
+
+function drawLists() {
+  const view = content().getBoundingClientRect();
+  if (!view.height) return;
+  for (const list of lists) {
+    if (!list.columns) measureList(list);
+    const { container, items, nodes, columns, rowHeight, rows } = list;
+    const top = view.top - container.getBoundingClientRect().top;
+    const from = Math.max(0, Math.min(rows - 1, Math.floor((top - OVERSCAN) / rowHeight)));
+    const to = Math.max(from + 1, Math.min(rows, Math.ceil((top + view.height + OVERSCAN) / rowHeight)));
+    if (list.from === from && list.to === to) continue;
+    Object.assign(list, { from, to });
+    const first = from * columns, end = Math.min(items.length, to * columns);
+    for (const [i, node] of nodes) {
+      if (i < first || i >= end) { node.remove(); nodes.delete(i); }
+    }
+    let at = container.firstChild;
+    for (let i = first; i < end; i++) {
+      const node = nodeFor(list, i);
+      if (node === at) at = at.nextSibling;
+      else container.insertBefore(node, at);
+    }
+    container.style.paddingTop = from * rowHeight + "px";
+    container.style.paddingBottom = (rows - to) * rowHeight + "px";
+  }
+}
+
+// A redraw takes over the nodes already on screen if they'd come out the same, so
+// thumbnails don't flash.
+function reusable(item, make) {
+  const look = JSON.stringify([S.layout, S.current.mode, S.query, item.name, item.modified, item.size, item.count, item.private,
+    item.type === "file" && thumbURL(item)]);
+  const old = onScreen.get(item.key);
+  if (old?.look === look) return old.node;
+  const node = make(item);
+  onScreen.set(item.key, { look, node });
+  return node;
+}
+const onScreen = new Map();
+
+const drawSoon = (() => {
+  let frame = 0;
+  return () => { frame ||= requestAnimationFrame(() => { frame = 0; drawLists(); forgetOffScreen(); }); };
+})();
+
+const forgetOffScreen = debounce(() => {
+  for (const [key, { node }] of onScreen) if (!node.isConnected) onScreen.delete(key);
+}, 500);
+
+function resizeLists() {
+  for (const list of lists) Object.assign(list, { columns: 0, from: -1 });
+  drawSoon();
+}
+
+function scrollToKey(key, block = "nearest") {
+  for (const list of lists) {
+    const i = list.items.findIndex((item) => item.key === key);
+    if (i < 0) continue;
+    const root = content(), view = root.getBoundingClientRect();
+    const head = $(".list-head", root)?.offsetHeight || 0;
+    const top = list.container.getBoundingClientRect().top - view.top + Math.floor(i / list.columns) * list.rowHeight;
+    const bottom = top + list.rowHeight;
+    if (block === "center") root.scrollTop += top - (view.height - list.rowHeight) / 2;
+    else if (top < head + 8) root.scrollTop += top - head - 8;
+    else if (bottom > view.height - 8) root.scrollTop += bottom - view.height + 8;
+    return drawLists();
+  }
+}
+
+// MARK: - Thumbnails
+
+// The server keeps a small copy of each image and video. The first time one is
+// needed it answers 404, and this browser makes it and sends it back.
+const SMALL_IMAGE = 64 * 1024; // the server sends images up to this size as they are
+const thumbURL = (f) => f.thumb || `/_loft/api/thumb?${fileQuery(f)}&v=${f.modified.toString(36)}`;
+
+const madeThumbs = new Map(); // thumbnail address -> promise of a blob: URL
+const seenThumbs = new Set(); // addresses this browser has already loaded
+
+// Waits a moment before loading so a fast scroll doesn't fetch what it passes.
+let waitingThumbs = [];
+function showThumb(f, img, onFail) {
+  if (seenThumbs.has(thumbURL(f))) {
+    img.classList.add("loaded");
+    return loadThumb({ f, img, onFail });
+  }
+  if (!waitingThumbs.length) {
+    setTimeout(() => {
+      const batch = waitingThumbs;
+      waitingThumbs = [];
+      for (const t of batch) if (t.img.isConnected) loadThumb(t); else onScreen.delete(t.f.key);
+    }, 40);
+  }
+  waitingThumbs.push({ f, img, onFail });
+}
+
+function loadThumb({ f, img, onFail }) {
+  const address = thumbURL(f);
+  const make = () => {
+    makeThumb(f, rawURL(f), () => img.isConnected).then((url) => {
+      img.onerror = onFail;
+      img.src = url;
+    }, (err) => {
+      if (!img.isConnected) return onScreen.delete(f.key);
+      if (err === scrolledPast) return make();
+      if (f.kind !== "image") return onFail();
+      img.onerror = onFail;
+      img.src = rawURL(f);
+    });
+  };
+  img.onload = () => { img.classList.add("loaded"); seenThumbs.add(address); };
+  if (madeThumbs.has(address)) return make();
+  img.onerror = make;
+  img.src = address;
+}
+
+function makeThumb(f, source, wanted = () => true) {
+  const address = thumbURL(f);
+  if (!madeThumbs.has(address)) {
+    const shrink = f.kind === "video" ? videoQueue : imageQueue;
+    const made = shrink(source, wanted).then((blob) => {
+      fetch("/_loft/api/thumb?" + fileQuery(f), { method: "POST", headers: { "X-Loft": "1" }, body: blob }).catch(() => {});
+      return URL.createObjectURL(blob);
+    });
+    made.catch(() => madeThumbs.delete(address));
+    madeThumbs.set(address, made);
+  }
+  return madeThumbs.get(address);
+}
+
+const scrolledPast = new Error("Scrolled past");
+
+// Runs a few at a time, newest first since that's what's on screen, and skips
+// those no longer wanted.
+function thumbQueue(limit, run) {
+  const waiting = [];
+  let active = 0;
+  const next = () => {
+    while (active < limit && waiting.length) {
+      const { source, wanted, resolve, reject } = waiting.pop();
+      if (!wanted()) { reject(scrolledPast); continue; }
+      active++;
+      run(source).then(resolve, reject).finally(() => { active--; next(); });
+    }
+  };
+  return (source, wanted) => new Promise((resolve, reject) => {
+    waiting.push({ source, wanted, resolve, reject });
+    next();
+  });
+}
+
+let shrinker = null;
+const shrinking = new Map();
+const imageQueue = thumbQueue(4, (source) => new Promise((resolve, reject) => {
+  if (!shrinker) {
+    shrinker = new Worker(new URL("thumb.js", import.meta.url));
+    shrinker.onmessage = ({ data: { id, thumb, error } }) => {
+      const job = shrinking.get(id);
+      shrinking.delete(id);
+      thumb ? job.resolve(thumb) : job.reject(new Error(error));
+    };
+  }
+  const id = crypto.randomUUID();
+  shrinking.set(id, { resolve, reject });
+  shrinker.postMessage({ id, source });
+}));
+
+const videoQueue = thumbQueue(2, async (source) => {
+  const url = typeof source === "string" ? source : URL.createObjectURL(source);
+  const video = h("video", { muted: true, playsInline: true, preload: "auto", crossOrigin: "anonymous" });
+  try {
+    await new Promise((resolve, reject) => {
+      video.onloadedmetadata = () => { video.currentTime = Math.min(0.5, video.duration / 2 || 0); };
+      video.onseeked = resolve;
+      video.onerror = () => reject(new Error("Can't read this video"));
+      setTimeout(() => reject(new Error("Timed out")), 20000);
+      video.src = url;
+    });
+    const scale = Math.min(1, Math.max(480 / video.videoWidth, 360 / video.videoHeight));
+    const canvas = h("canvas", { width: Math.round(video.videoWidth * scale), height: Math.round(video.videoHeight * scale) });
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+    return await new Promise((resolve, reject) =>
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("Can't draw this video"))), "image/webp", 0.8));
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+    if (url !== source) URL.revokeObjectURL(url);
+  }
+});
 
 function itemMenuButton() {
   return h("button", { class: "icon-btn small item-menu", "aria-label": "More actions", "data-menu": "" }, icon("more"));
@@ -566,13 +863,13 @@ function gridView() {
     if (files.length || mode === "search") frag.append(h("div", { class: "section-title", text: "Folders" }));
     const grid = h("div", { class: "folder-grid" });
     frag.append(grid);
-    appendChunked(grid, folders, folderTile);
+    addList(grid, folders, folderTile);
   }
   if (files.length) {
     if (folders.length) frag.append(h("div", { class: "section-title", text: "Files" }));
     const grid = h("div", { class: "file-grid" });
     frag.append(grid);
-    appendChunked(grid, files, fileCard);
+    addList(grid, files, fileCard);
   }
   return frag;
 }
@@ -593,22 +890,11 @@ function folderTile(f) {
     itemMenuButton());
 }
 
-function thumbFor(f, big = true) {
-  if (f.kind === "image") {
+function thumbFor(f) {
+  if (f.kind === "image" || f.kind === "video") {
     const img = h("img", { alt: "", decoding: "async", draggable: "false" });
-    img.dataset.src = rawURL(f);
-    img.addEventListener("load", () => img.classList.add("loaded"));
-    img.addEventListener("error", () => img.replaceWith(icon(KIND.image.icon, "big-icon k-image")));
-    lazyMedia.observe(img);
-    return [img];
-  }
-  if (f.kind === "video" && big) {
-    const v = h("video", { muted: true, preload: "metadata", playsinline: true, disablepictureinpicture: true });
-    v.dataset.src = rawURL(f) + "#t=0.5";
-    v.addEventListener("loadeddata", () => v.classList.add("loaded"));
-    v.addEventListener("error", () => v.replaceWith(icon("video", "big-icon k-video")));
-    lazyMedia.observe(v);
-    return [v, h("span", { class: "play" })];
+    showThumb(f, img, () => img.replaceWith(icon(KIND[f.kind].icon, "big-icon k-" + f.kind)));
+    return [img, f.kind === "video" ? h("span", { class: "play" }) : null];
   }
   return [icon(KIND[f.kind].icon, "big-icon k-" + f.kind), f.ext ? h("span", { class: "ext", text: f.ext }) : null];
 }
@@ -634,7 +920,7 @@ function listView() {
       head("Modified", "modified"), head("Size", "size", "r"), h("span")));
   const body = h("div");
   list.append(body);
-  appendChunked(body, [...folders, ...files], (item) => listRow(item, withPath));
+  addList(body, [...folders, ...files], (item) => listRow(item, withPath));
   return list;
 }
 
@@ -644,9 +930,7 @@ function listRow(item, withPath) {
   if (isFolder) lead = icon("folder", "k-folder");
   else if (item.kind === "image") {
     lead = h("img", { class: "mini", alt: "", decoding: "async", draggable: "false" });
-    lead.dataset.src = rawURL(item);
-    lead.addEventListener("error", () => lead.replaceWith(icon("image", "k-image")));
-    lazyMedia.observe(lead);
+    showThumb(item, lead, () => lead.replaceWith(icon("image", "k-image")));
   } else lead = icon(KIND[item.kind].icon, "k-" + item.kind);
   const dir = isFolder ? item.parent : item.dir;
   return h("div", { class: "row", "data-key": item.key, draggable: "true", tabindex: "-1" },
@@ -659,11 +943,13 @@ function listRow(item, withPath) {
 
 // MARK: - Selection
 
+function paintNode(node) {
+  node.classList.toggle("sel", S.selected.has(node.dataset.key));
+  node.classList.toggle("focus", S.focus === node.dataset.key && S.selected.size > 0 && keyboardNav);
+}
+
 function paintSelection() {
-  for (const node of $$("[data-key]", content())) {
-    node.classList.toggle("sel", S.selected.has(node.dataset.key));
-    node.classList.toggle("focus", S.focus === node.dataset.key && S.selected.size > 0 && keyboardNav);
-  }
+  for (const list of lists) list.nodes.forEach((node) => paintNode(node));
   const n = S.selected.size;
   const bar = $("#selection-bar");
   bar.hidden = n === 0;
@@ -705,7 +991,14 @@ function select(key, { toggle = false, range = false } = {}) {
   }
   S.focus = key;
   paintSelection();
+  preloadFocused();
 }
+
+// Fetches a picture before it's opened.
+function preload(f) {
+  if (f?.kind === "image" && f.size < 10e6) new Image().src = rawURL(f);
+}
+const preloadFocused = debounce(() => preload(S.items.get(S.focus)), 80);
 
 function clearSelection() {
   S.selected.clear();
@@ -810,14 +1103,13 @@ function visibilityEntries(items) {
 async function setVisibility(items, makePrivate) {
   const files = filesIn(items).filter((f) => f.private !== makePrivate);
   if (!files.length) return;
-  try {
-    await api("/_loft/api/visibility", { method: "POST", body: { keys: items.map((i) => i.key), private: makePrivate } });
+  const changed = new Set(files.map((f) => f.key));
+  const objects = S.objects.map((o) => changed.has(o.k) ? { ...o, p: makePrivate, t: keepThumb(o) } : o);
+  const saved = await change(objects, "/_loft/api/visibility", { keys: items.map((i) => i.key), private: makePrivate });
+  if (saved) {
     const what = files.length === 1 ? `“${files[0].name}” is` : `${plural(files.length, "file")} are`;
     toast(`${what} now ${makePrivate ? "private" : "public"}`);
-  } catch (err) {
-    toast(err.message, { error: true });
   }
-  await load();
   if (!$("#viewer").hidden) {
     V.list = V.list.map((f) => S.items.get(f.key) || f);
     renderViewer();
@@ -913,10 +1205,8 @@ function newFolderDialog(dir) {
     check: (name) => siblingNames(dir).has(name.toLowerCase()) ? "Something with that name is already here" : null,
     action: async (name) => {
       const key = dir + name + "/";
-      await api("/_loft/api/folder", { method: "POST", body: { key } });
       S.pendingSelect = key;
-      await load();
-      toast("Folder created");
+      change([...S.objects, { k: key, s: 0, m: Date.now() }], "/_loft/api/folder", { key });
     },
   });
 }
@@ -932,10 +1222,8 @@ function renameDialog(item) {
     action: async (name) => {
       if (name === item.name) return;
       const to = dir + name + (item.type === "folder" ? "/" : "");
-      await api("/_loft/api/move", { method: "POST", body: { moves: [{ from: item.key, to }] } });
       S.pendingSelect = to;
-      await load();
-      toast("Renamed");
+      moveItems([{ from: item.key, to }]);
     },
   });
 }
@@ -950,15 +1238,9 @@ function deleteDialog(items) {
     actions: [{ label: "Cancel" }, {
       label: "Delete", kind: "danger",
       run: async () => {
-        try {
-          await api("/_loft/api/delete", { method: "POST", body: { keys: items.map((i) => i.key) } });
-          toast(items.length === 1 ? "Deleted" : `Deleted ${items.length} items`);
-        } catch (err) {
-          toast(err.message, { error: true });
-        }
         clearSelection();
+        removeItems(items).then((ok) => ok && toast(items.length === 1 ? "Deleted" : `Deleted ${items.length} items`));
         if (!$("#viewer").hidden) viewerAfterDelete(items);
-        await load();
       },
     }],
   });
@@ -995,9 +1277,7 @@ function moveDialog(items) {
         const names = siblingNames(at);
         const clash = items.find((i) => names.has(i.name.toLowerCase()));
         if (clash) { error.textContent = `“${clash.name}” already exists there`; return false; }
-        try {
-          await moveInto(items, at);
-        } catch (err) { error.textContent = err.message; return false; }
+        moveInto(items, at);
       },
     }],
   });
@@ -1008,10 +1288,8 @@ async function moveInto(items, dest) {
   const moves = items.map((i) => ({ from: i.key, to: dest + i.name + (i.type === "folder" ? "/" : "") }))
     .filter((m) => m.from !== m.to && !(m.from.endsWith("/") && dest.startsWith(m.from)));
   if (!moves.length) return;
-  await api("/_loft/api/move", { method: "POST", body: { moves } });
   clearSelection();
-  await load();
-  toast((moves.length === 1 ? "Moved" : `Moved ${moves.length} items`) + " to " + (dest ? dest.slice(0, -1).split("/").pop() : "My files"));
+  if (await moveItems(moves)) toast((moves.length === 1 ? "Moved" : `Moved ${moves.length} items`) + " to " + (dest ? dest.slice(0, -1).split("/").pop() : "My files"));
 }
 
 function shareDialog(file) {
@@ -1298,8 +1576,8 @@ function renderViewer() {
   }
   stage.replaceChildren(node);
 
-  const next = V.list[V.index + 1];
-  if (next?.kind === "image") new Image().src = rawURL(next);
+  preload(V.list[V.index + 1]);
+  preload(V.list[V.index - 1]);
 
   const dir = f.dir;
   const rows = [
@@ -1423,7 +1701,10 @@ async function startUpload(u) {
     const obj = await api("/_loft/api/uploads/finish", { method: "POST", body: {
       key: u.key, private: plan.private, uploadId: plan.uploadId, parts } });
     Object.assign(u, { status: "done", loaded: u.file.size });
+    const f = { key: obj.k, kind: kindOf(extOf(u.name)), modified: obj.m, private: !!obj.p };
+    if (f.kind === "video" || (f.kind === "image" && obj.s > SMALL_IMAGE)) makeThumb(f, u.file).catch(() => {});
     S.objects.push(obj);
+    S.changes++;
     refreshSoon();
   } catch (err) {
     Object.assign(u, { status: "failed", error: err.message });
@@ -1438,7 +1719,7 @@ async function startUpload(u) {
   }
 }
 
-const refreshSoon = debounce(() => { buildModel(S.objects); render({ keepScroll: true }); }, 250);
+const refreshSoon = debounce(() => setObjects(S.objects), 250);
 
 let uploadsFrame = 0;
 function drawUploads() {
@@ -1594,9 +1875,7 @@ function setupDragAndDrop() {
       const names = siblingNames(folder);
       const clash = items.find((i) => names.has(i.name.toLowerCase()) && (i.type === "folder" ? i.parent : i.dir) !== folder);
       if (clash) return toast(`“${clash.name}” already exists there`, { error: true });
-      try { await moveInto(items.filter((i) => (i.type === "folder" ? i.parent : i.dir) !== folder), folder); }
-      catch (err) { toast(err.message, { error: true }); }
-      return;
+      return moveInto(items.filter((i) => (i.type === "folder" ? i.parent : i.dir) !== folder), folder);
     }
     if (!e.dataTransfer.types.includes("Files") || $("#app").hidden) return;
     e.preventDefault();
@@ -1656,7 +1935,7 @@ function setupEvents() {
     store.set("layout", S.layout);
     render({ keepScroll: true });
   });
-  $("#refresh-button").addEventListener("click", () => load({ fresh: true }));
+  $("#refresh-button").addEventListener("click", () => load());
   $("#theme-button").addEventListener("click", toggleTheme);
   $("#settings-button").addEventListener("click", settingsDialog);
   $("#logout-button").addEventListener("click", async () => {
@@ -1722,11 +2001,12 @@ function setupEvents() {
   $("#modal").addEventListener("mousedown", (e) => { if (e.target.id === "modal") dialogState?.close(); });
   document.addEventListener("mousedown", (e) => { if (menuState && !e.target.closest("#menu")) closeMenu(); });
   addEventListener("resize", closeMenu);
-  c.addEventListener("scroll", closeMenu, { passive: true });
+  c.addEventListener("scroll", () => { closeMenu(); drawSoon(); }, { passive: true });
+  new ResizeObserver(resizeLists).observe(c);
   addEventListener("hashchange", onRoute);
   addEventListener("focus", () => { if (S.loaded && Date.now() - S.loadedAt > 30000) load({ quiet: true }); });
   addEventListener("beforeunload", (e) => {
-    if (U.items.some((u) => u.status === "uploading" || u.status === "queued")) e.preventDefault();
+    if (S.saving || U.items.some((u) => u.status === "uploading" || u.status === "queued")) e.preventDefault();
   });
   document.addEventListener("keydown", onKey);
 }
@@ -1800,22 +2080,13 @@ function moveFocus(key, extend) {
   keyboardNav = true;
   const keys = S.visible.map((i) => i.key);
   let i = keys.indexOf(S.focus);
-  if (i < 0) { select(keys[0]); return scrollToFocus(); }
-  let step = 1;
-  if (S.layout === "grid" && (key === "ArrowUp" || key === "ArrowDown")) {
-    const node = content().querySelector(`[data-key="${CSS.escape(S.focus)}"]`);
-    const grid = node?.parentElement;
-    if (grid) step = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
-  }
+  if (i < 0) { select(keys[0]); return scrollToKey(keys[0]); }
+  const step = key === "ArrowUp" || key === "ArrowDown" ? lists.find((l) => l.items.includes(S.visible[i])).columns : 1;
   const delta = key === "ArrowLeft" || key === "ArrowUp" ? -step : step;
   if (S.layout === "list" && (key === "ArrowLeft" || key === "ArrowRight")) return;
   i = Math.max(0, Math.min(keys.length - 1, i + delta));
   select(keys[i], { range: extend });
-  scrollToFocus();
-}
-
-function scrollToFocus() {
-  content().querySelector(`[data-key="${CSS.escape(S.focus)}"]`)?.scrollIntoView({ block: "nearest" });
+  scrollToKey(keys[i]);
 }
 
 // MARK: - Theme
@@ -1837,6 +2108,7 @@ function toggleTheme() {
 // MARK: - Sign in
 
 function showLogin() {
+  forget();
   $("#app").hidden = true;
   $("#viewer").hidden = true;
   $("#login").hidden = false;
@@ -1866,12 +2138,28 @@ function setupLogin() {
 
 // MARK: - Start
 
-async function start() {
+function showApp() {
   $("#app").hidden = false;
-  api("/_loft/api/settings").then((settings) => (S.settings = settings)).catch(() => {});
   $("#logout-button").hidden = !S.authRequired;
-  S.route = parseRoute();
   render();
+}
+
+// With a copy of the listing the drive shows at once and everything is fetched
+// together. Without one, the visitor most likely has to sign in first.
+async function start() {
+  S.route = parseRoute();
+  const hasCopy = S.loaded;
+  const session = api("/_loft/api/session");
+  if (hasCopy) {
+    showApp();
+    load();
+  }
+  const { authed, ...about } = await session;
+  Object.assign(S, about);
+  if (!authed) return showLogin();
+  api("/_loft/api/settings").then((settings) => (S.settings = settings)).catch(() => {});
+  if (hasCopy) return;
+  showApp();
   await load();
 }
 
@@ -1882,11 +2170,10 @@ async function boot() {
   setupEvents();
   setupDragAndDrop();
   try {
-    const s = await api("/_loft/api/session");
-    Object.assign(S, { bucket: s.bucket, publicURL: s.publicURL, authRequired: s.authRequired });
-    if (s.authRequired && !s.authed) return showLogin();
+    openCopy();
     await start();
   } catch (err) {
+    if (S.loaded) return toast(err.message, { error: true });
     document.body.append(h("p", { class: "muted", text: "Couldn't start: " + err.message }));
   }
 }
